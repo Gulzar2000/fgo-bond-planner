@@ -8,6 +8,26 @@ function createBondEngine() {
   const threshold = (person, level) => level === 0 ? 0 : person.growth[level - 1];
   const isSelectableCE = ({id}) => id !== 9408810; // 越过大洪水
 
+  function readCaptureText(text, catalog) {
+    let raw;
+    try {
+      const content = text.trim();
+      if (content.startsWith('{') || content.startsWith('[')) {
+        raw = JSON.parse(content);
+      } else {
+        const decoded = content.includes('%') ? decodeURIComponent(content) : content;
+        const base64 = decoded.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        raw = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
+      }
+    } catch {
+      throw new SyntaxError('无法解析此文件。请选择明文或 Base64 编码的完整 toplogin JSON。');
+    }
+    return readCapture(raw, catalog);
+  }
+
   function readCapture(raw, catalog) {
     if (Array.isArray(raw) && raw.length === 1) raw = raw[0];
     const body = raw?.cache?.replaced ?? raw?.mstData ?? raw;
@@ -1371,7 +1391,7 @@ function createBondEngine() {
     return output;
   }
 
-  return {readCapture, plan, groupCEs, canDeploy, isSelectableCE, ceEffectsForQuest, otherCEs};
+  return {readCapture, readCaptureText, plan, groupCEs, canDeploy, isSelectableCE, ceEffectsForQuest, otherCEs};
 }
 
 if (typeof module !== 'undefined') module.exports = createBondEngine;

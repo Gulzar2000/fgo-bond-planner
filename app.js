@@ -689,9 +689,9 @@ function acceptAccount(parsed, demo = false) {
 async function importFile(file) {
   if (!file) return;
   try {
-    acceptAccount(engine.readCapture(JSON.parse((await file.text()).replace(/^\uFEFF/, '')), catalog));
+    acceptAccount(engine.readCaptureText(await file.text(), catalog));
   } catch (error) {
-    setError(error instanceof SyntaxError ? '无法解析此文件。请选择已解密的完整 JSON 抓包。' : error.message);
+    setError(error.message);
   }
 }
 

@@ -3,7 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {readCapture, plan, groupCEs, ceEffectsForQuest} = require('./engine.js')();
+const {readCapture, readCaptureText, plan, groupCEs, ceEffectsForQuest} = require('./engine.js')();
 
 const growth = Array.from({length: 16}, (_, i) => (i + 1) * 100);
 const person = (id, traits = []) => ({id, no: id, name: `从者 ${id}`, growth, variants: {4: {cost: 1, traits}}});
@@ -37,6 +37,32 @@ test('capture records the identity of owned CEs even if only non-MLB or in stora
   const parsed = readCapture(fixture, catalog([person(1)], [card(9000001, [effect(50)]), card(9000002, [effect(50)])]));
   assert.deepEqual(parsed.inventory, [{id: 9000001, levels: [0]}]);
   assert.deepEqual(parsed.ownedCEIds, [9000001, 9000002]);
+});
+
+test('capture text imports plain and Base64 login JSON with the same exact points and CE inventory', () => {
+  const fixture = [{response: [{message: '测试😀'}], cache: {replaced: {
+    userSvtCollection: [{svtId: 1, status: 2, friendship: 1043, friendshipRank: 10, friendshipExceedCount: 1}],
+    userSvt: [{svtId: 1}, {svtId: 9000001, limitCount: 4}],
+  }}}];
+  const data = catalog([person(1)], [card(9000001, [effect(50)])]);
+  const json = JSON.stringify(fixture);
+  const base64 = Buffer.from(json).toString('base64');
+  const base64url = Buffer.from(json).toString('base64url');
+  const expected = readCapture(fixture, data);
+  for (const text of [`\uFEFF${json}\n`, base64, `${base64.slice(0, 32)}\r\n${base64.slice(32)}`,
+    base64url, encodeURIComponent(base64)]) {
+    assert.deepEqual(readCaptureText(text, data), expected);
+  }
+});
+
+test('invalid capture text reports a format error and valid unrelated JSON reports missing game data', () => {
+  const data = catalog([]);
+  for (const invalid of ['{', '###', '%zz', '/w==', Buffer.from('not JSON').toString('base64')]) {
+    assert.throws(() => readCaptureText(invalid, data), /无法解析此文件/);
+  }
+  for (const unrelated of ['{}', 'e30=']) {
+    assert.throws(() => readCaptureText(unrelated, data), /没有找到 userSvtCollection/);
+  }
 });
 
 test('Chaldea Teatime uses +15% on a maxed borrowed copy and its actual lower bonuses in other variants', () => {
