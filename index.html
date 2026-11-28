@@ -66,7 +66,7 @@
               <label>可用茶壶数<input id="tea" type="number" min="0" value="0" required></label>
               <label>茶壶倍率<select id="multiplier"><option value="2">2 倍</option><option value="3">3 倍</option></select></label>
             </div>
-            <p class="note" id="lantern-target-note" hidden>目标数量受指定从者、自动分配和编队 Lv.15 设置限制。梦火喂下并刷满新解锁的等级后，计入目标。</p>
+            <p class="note" id="lantern-target-note" hidden>自动补位的从者刷到羁绊上限后会换人。梦火目标从者可继续刷到计划等级，手动锁定的从者保留站位。刷满本次新解锁的等级后，计入梦火目标。</p>
             <label class="check" id="lantern-exception-label"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>可超过计分上限，刷到已解锁等级。需要让锁定从者超过计分上限刷到 Lv.15 时，请在对应从者的位置勾选。</small></span></label>
             <label class="check"><input type="checkbox" id="fewer-switches"><span><strong>减少换队</strong><small>保持规划目标，在原方案局数加上允许的局数后，搜索换队更少的方案。</small></span></label>
             <label id="switch-extra-runs-row" hidden>允许增加的局数<input type="number" id="switch-extra-runs" min="0" step="1" value="0" required disabled></label>

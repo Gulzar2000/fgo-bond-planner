@@ -763,12 +763,11 @@ function syncMode() {
   const all = mode === 'all';
   const lanterns = mode === 'lanterns';
   $('run-label').hidden = mode !== 'runs';
-  $('level-label').hidden = lanterns;
   $('lantern-exception-label').hidden = lanterns;
   $('lantern-target-label').hidden = !lanterns;
   $('lantern-target-note').hidden = !lanterns;
   $('lantern-target').disabled = !lanterns;
-  $('level-label').firstChild.textContent = all ? '全员目标等级' : '羁绊计分上限';
+  $('level-label').firstChild.textContent = all ? '全员目标等级' : lanterns ? '自动换人羁绊上限' : '羁绊计分上限';
   syncSwitchSettings();
   clearResult();
 }
@@ -790,7 +789,7 @@ function configFromForm() {
   }));
   return {
     quest: {...base, grand: $('grand-mode').checked, name: base?.name ?? '自定义关卡', ap: numberIn('quest-ap'), bond: numberIn('quest-bond')},
-    mode, level: mode === 'lanterns' ? 10 : numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
+    mode, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
     runLimit: mode === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
     finishLanterns: mode !== 'lanterns' && $('lantern').checked,
     lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
@@ -1012,8 +1011,9 @@ function renderSelectedPlan(result) {
     if (step.bond15.length) {
       detail.append(element('p', `本段梦火的指引 +${step.bond15.length * 25}% · ${step.bond15.map(personName).join('、')}`, 'note stage-note'));
     }
-    if (!lanternMode && step.reached.length) {
-      detail.append(element('p', `本段达标 Lv.${resultConfig.level} · ${step.reached.map(personName).join('、')}`, 'note stage-note'));
+    if (step.reached.length) {
+      const reached = lanternMode ? '本段达到羁绊上限' : '本段达标';
+      detail.append(element('p', `${reached} Lv.${resultConfig.level} · ${step.reached.map(personName).join('、')}`, 'note stage-note'));
     } else if (!lanternMode && step.runs) {
       detail.append(element('p', '本段无新增达标', 'note stage-note'));
     }

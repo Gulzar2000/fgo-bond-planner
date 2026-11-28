@@ -174,6 +174,36 @@ test('a filled dreamfire breaks an otherwise identical result segment', () => {
   assert.equal(result.switches, 0);
 });
 
+test('dreamfire planning replaces capped automatic fillers and keeps manually locked positions', () => {
+  const data = catalog([person(1), person(2), person(3), person(4), person(5)]);
+  const player = account([held(1, 1000, 10, 10), held(2, 190, 1), held(3, 190, 1),
+    held(4, 1500, 15, 15), held(5, 200, 2)]);
+  const result = plan(data, player, config({mode: 'lanterns', lanternTarget: 1, level: 2,
+    slots: [{}, {}, {servant: 5}], manualLanterns: [{id: 1, maxLevel: 11}], switchExtraRuns: 3}));
+  assert.equal(result.runs, 10);
+  assert.equal(result.lanternPlan.filled, 1);
+  assert.deepEqual(result.steps.map(({runs}) => runs), [1, 1, 8]);
+  const fillers = result.steps.slice(0, 2).map(({members}) => members.find((id) => id === 2 || id === 3));
+  assert.deepEqual(new Set(fillers), new Set([2, 3]));
+  for (const step of result.steps) {
+    assert.ok(step.members.includes(1));
+    assert.equal(step.members[2], 5);
+    assert.ok(!step.members.includes(4));
+  }
+  assert.deepEqual(result.steps.at(-1).members, [1, null, 5]);
+  assert.equal(result.switchSearch.alternative, null);
+});
+
+test('an optional designated servant is rotated out at the common cap even with a higher unlocked level', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1400, 14, 14), held(2, 990, 9, 12)]);
+  const result = plan(data, player, config({mode: 'lanterns', lanternTarget: 1, level: 10,
+    slots: [{}, {}], manualLanterns: [{id: 1, maxLevel: 15}, {id: 2, maxLevel: 13}]}));
+  assert.equal(result.lanternPlan.filled, 1);
+  assert.deepEqual(result.steps[0].gains, [[1, 10], [2, 10]]);
+  assert.ok(result.steps.slice(1).every(({members}) => !members.includes(2)));
+});
+
 test('Chaldea Teatime uses +15% on a maxed borrowed copy and its actual lower bonuses in other variants', () => {
   require('./catalog.js');
   const teatime = globalThis.BOND_CATALOG.ces.find((ce) => ce.id === 9403520);

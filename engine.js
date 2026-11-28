@@ -464,7 +464,7 @@ function createBondEngine() {
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
     if (!open.length) return [fixed];
     const pool = ctx.people.map((person, i) => ({person, i}))
-      .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i]);
+      .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]));
     const fixedCost = sum(ctx.slots.map((s, i) => (fixed[i] == null ? 0 : ctx.people[fixed[i]].cost) + (s.support ? 0 : s.lock?.cost ?? 0)));
     const estimates = new Map(pool.map(({person, i}) => {
       const targeted = [...ctx.ownGroups, ...ctx.supportGroups].map((g) => sum(g.effects.map((e) =>
@@ -1183,12 +1183,14 @@ function createBondEngine() {
   }
 
   function lanternAllocation(ctx, selected, budget, strategy) {
+    const countMode = ctx.config.mode === 'lanterns';
     const maxAdditional = ctx.people.map((p, i) => ctx.eligible[i] && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15))
       ? 15 - p.maxRank : 0);
     const manual = maxAdditional.map(() => 0);
     const personalCaps = maxAdditional.map(() => null);
     const manualGoals = maxAdditional.map(() => 0);
-    const normalRooms = [...ctx.initial];
+    const normalRooms = countMode ? ctx.people.map((person, i) => ctx.eligible[i]
+      ? Math.min(person.gap, Math.max(0, (threshold(person, person.maxRank) ?? 0) - person.points)) : 0) : [...ctx.initial];
     for (const preference of selected) {
       const i = ctx.personById.get(preference.id);
       const person = ctx.people[i];
@@ -1199,7 +1201,8 @@ function createBondEngine() {
       personalCaps[i] = level;
       manual[i] = Math.max(0, level - person.maxRank);
       if (manual[i] > maxAdditional[i]) throw new Error(`${person.name}的指定梦火超出可用范围。`);
-      normalRooms[i] = Math.max(0, threshold(person, Math.min(level, person.maxRank)) - person.points);
+      const personalRoom = Math.max(0, threshold(person, Math.min(level, person.maxRank)) - person.points);
+      normalRooms[i] = countMode ? Math.min(normalRooms[i], personalRoom) : personalRoom;
       if (preference.mustFinish) manualGoals[i] = Math.max(0, threshold(person, level) - person.points);
     }
     for (const [i, person] of ctx.people.entries()) {
@@ -1220,7 +1223,7 @@ function createBondEngine() {
         const distance = Math.max(0, limit - person.points);
         const neededForGoal = ctx.config.mode === 'all' && limit - person.points < ctx.targets[i];
         const nextCap = threshold(person, person.maxRank + assigned + 1);
-        const demand = ctx.config.mustFinishAuto || ctx.config.mode === 'lanterns'
+        const demand = ctx.config.mustFinishAuto || countMode
           ? nextCap - person.points : distance + (nextCap - limit) * 0.03;
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
         const priority = demand / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
@@ -1286,7 +1289,8 @@ function createBondEngine() {
       if (hasGoals && !needs.some(Boolean)) break;
       const capAt = (i, rank) => {
         const p = ctx.people[i];
-        return Math.max(ctx.normalRooms[i], ctx.quotas[i] ? threshold(p, rank) - p.points : 0);
+        const canExceed = ctx.quotas[i] || ctx.countGoals?.[i];
+        return Math.max(ctx.normalRooms[i], canExceed ? threshold(p, rank) - p.points : 0);
       };
       const room = (i, rank) => Math.min(remaining[i], Math.max(0, capAt(i, rank) - gained(ctx, remaining, i)));
       const canFeed = ctx.people.map((p, i) => ranks[i] < p.maxRank + ctx.quotas[i] &&
@@ -1300,8 +1304,11 @@ function createBondEngine() {
         : mustProgress.some(Boolean) ? mustProgress : available;
       let useTea = tea > 0 && ctx.config.multiplier > 1;
       let multiplier = useTea ? ctx.config.multiplier : 1;
-      let selected = selectTeam(ctx, remaining, scoreRoom, multiplier * (block || 1));
-      if (block && previous && selected) {
+      const autoEligible = ctx.countGoals ? available : null;
+      let selected = selectTeam(autoEligible ? {...ctx, autoEligible} : ctx, remaining, scoreRoom, multiplier * (block || 1));
+      const previousStillEligible = !autoEligible || previous?.members.every((i, pos) =>
+        i == null || autoEligible[i] || ctx.templates[previous.formationIndex].slots[pos].servant);
+      if (block && previous && selected && previousStillEligible) {
         const current = scoreTeam(ctx, previous, remaining);
         const multi = multiplier * block;
         const score = credits(current.members, current.raw, remaining, multi, scoreRoom);
@@ -1395,7 +1402,10 @@ function createBondEngine() {
     for (const strategy of strategies) {
       if (best && Date.now() >= deadline) break;
       const allocation = lanternAllocation(ctx, selected, budget, strategy);
-      if (countMode) allocation.countGoals = lanternCountGoals(allocation, strategy);
+      if (countMode) {
+        allocation.countGoals = lanternCountGoals(allocation, strategy);
+        allocation.initial = allocation.normalRooms.map((room, i) => Math.max(room, allocation.countGoals[i]));
+      }
       const key = `${allocation.automatic}|${allocation.countGoals ?? ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
