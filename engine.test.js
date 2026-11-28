@@ -1,0 +1,469 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {readCapture, plan, groupCEs, ceEffectsForQuest} = require('./engine.js')();
+
+const growth = Array.from({length: 16}, (_, i) => (i + 1) * 100);
+const person = (id, traits = []) => ({id, no: id, name: `从者 ${id}`, growth, variants: {4: {cost: 1, traits}}});
+const held = (id, points = 0, rank = 0, maxRank = 10) => ({id, points, rank, maxRank, ascension: 4, grand: false});
+const effect = (rate, flat = 0, target = []) => ({team: true, rate, flat, target});
+const card = (id, effects) => ({id, name: `礼装 ${id}`, cost: 1, identity: id, cn: true,
+  variants: [0, 1].map(() => ({own: effects, support: effects}))});
+const catalog = (servants, ces = []) => ({servants, ces, rateCap: 5000});
+const account = (servants, ids = []) => ({servants, inventory: ids.map((id) => ({id, levels: [1]}))});
+const config = (patch = {}) => ({
+  mode: 'runs', level: 10, quest: {bond: 10, ap: 40}, maxCost: 20, apBudget: null, runLimit: 2,
+  teaCount: 0, multiplier: 2, finishLanterns: true, frontBonus: false, eventBonus: true,
+  exact: true, onlyCnSupport: true, grandMax: 0, supplementedCEs: [], excludedServants: [],
+  slots: [{}, {}], ...patch,
+});
+
+test('capture imports non-rounded account points and derives the unlocked level', () => {
+  const raw = {response: [{credential: 'ignored'}], cache: {replaced: {
+    userSvtCollection: [{svtId: '1', status: '2', friendship: '1043', friendshipRank: '10', friendshipExceedCount: '1', maxLimitCount: '4'}],
+    userSvt: [{svtId: '1', status: '0', dispLimitCount: '3', lv: '100'}, {svtId: '9000001', limitCount: '4'}],
+  }}};
+  const parsed = readCapture(raw, catalog([person(1)], [card(9000001, [effect(50)])]));
+  assert.deepEqual(parsed.servants, [held(1, 1043, 10, 11)]);
+  assert.deepEqual(parsed.inventory, [{id: 9000001, levels: [1]}]);
+  assert.equal(JSON.stringify(parsed).includes('credential'), false);
+});
+
+test('capture records the identity of owned CEs even if only non-MLB or in storage', () => {
+  const fixture = {userSvtCollection: [{svtId: 1, status: 2, friendship: 0, friendshipRank: 0, friendshipExceedCount: 0}],
+    userSvt: [{svtId: 1}, {svtId: 9000001, limitCount: 3}], userSvtStorage: [{svtId: 9000002, limitCount: 4}]};
+  const parsed = readCapture(fixture, catalog([person(1)], [card(9000001, [effect(50)]), card(9000002, [effect(50)])]));
+  assert.deepEqual(parsed.inventory, [{id: 9000001, levels: [0]}]);
+  assert.deepEqual(parsed.ownedCEIds, [9000001, 9000002]);
+});
+
+test('Chaldea Teatime uses +15% on a maxed borrowed copy and its actual lower bonuses in other variants', () => {
+  require('./catalog.js');
+  const teatime = globalThis.BOND_CATALOG.ces.find((ce) => ce.id === 9403520);
+  const data = catalog([person(1)], [teatime]);
+  const player = account([held(1)], [teatime.id]);
+  const settings = {quest: {bond: 100, ap: 40}, runLimit: 1};
+  for (const [slots, expected] of [
+    [[{servant: 1}, {support: true, ce: '9403520:1'}], 120],
+    [[{servant: 1}, {support: true, ce: '9403520:0'}], 108],
+    [[{servant: 1, ce: '9403520:1'}], 105],
+  ]) assert.equal(plan(data, player, config({...settings, slots})).total, expected);
+  const borrowed = plan(data, account([held(1)]), config({...settings, slots: [{servant: 1}, {support: true}]}));
+  assert.equal(borrowed.total, 115);
+  assert.equal(borrowed.steps[0].cards[1][0].level, 1);
+});
+
+test('lantern exception changes the credited cap while capped servants can fill open slots', () => {
+  const data = catalog([person(1), person(2)]);
+  const user = account([held(1, 1095, 10, 11), held(2, 975, 9, 10)]);
+  const on = plan(data, user, config());
+  const off = plan(data, user, config({finishLanterns: false}));
+  assert.equal(on.total, 25);
+  assert.equal(off.total, 20);
+  assert.equal(on.steps.flatMap((step) => step.gains).filter(([id]) => id === 1).reduce((n, [, gain]) => n + gain, 0), 5);
+  assert.ok(off.steps.every((step) => step.members.includes(1) && !step.gains.some(([id]) => id === 1)));
+  assert.equal(on.proven, true);
+});
+
+test('a pinned servant may exceed the chosen cap and switches on +25% the following run', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1490, 14, 15), held(2)]);
+  const settings = {level: 9, runLimit: 3, slots: [{servant: 1}, {}], finishLanterns: false};
+  for (const exact of [false, true]) {
+    const off = plan(data, player, config({...settings, exact}));
+    assert.equal(off.total, 30);
+    const on = plan(data, player, config({...settings, exact, slots: [{servant: 1, allowFixed15: true}, {}]}));
+    assert.equal(on.total, 44);
+    assert.equal(on.switches, 0);
+    assert.deepEqual(on.steps.map((row) => ({runs: row.runs, bond15: row.bond15, reached15: row.reached15})), [
+      {runs: 1, bond15: [], reached15: [1]}, {runs: 2, bond15: [1], reached15: []},
+    ]);
+  }
+});
+
+test('absolute extra rounds enable fewer switches without reducing anyone’s credited bond', () => {
+  const data = catalog([person(1, [901]), person(2, [902])], [
+    card(11, [effect(1000, 0, [901])]), card(12, [effect(1000, 0, [902])]),
+  ]);
+  const player = account([held(1, 970, 9), held(2, 970, 9)], [11, 12]);
+  const settings = {runLimit: 2, maxCost: 3, slots: [{servant: 1}, {servant: 2}]};
+  const original = plan(data, player, config({...settings, switchExtraRuns: 0}));
+  assert.equal(original.total, 60);
+  assert.equal(original.switches, 1);
+  assert.equal(original.switchSearch.ceiling, 2);
+  assert.equal(original.switchSearch.alternative, null);
+  const extended = plan(data, player, config({...settings, switchExtraRuns: 1}));
+  const {alternative, ceiling, provenSwitches} = extended.switchSearch;
+  assert.equal(ceiling, 3);
+  assert.equal(alternative.switches, 0);
+  assert.equal(alternative.runs, 3);
+  assert.deepEqual(alternative.remaining, original.remaining);
+  assert.deepEqual(alternative.shortfalls, []);
+  assert.equal(provenSwitches, true);
+  const apLimited = plan(data, player, config({...settings, switchExtraRuns: 1, apBudget: 80})).switchSearch;
+  assert.equal(apLimited.ceiling, 2);
+  assert.equal(apLimited.alternative, null);
+});
+
+test('fewer switches rejects the shorter plan that leaves a formerly completed servant behind', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 999, 9), held(2, 987, 9), held(3, 998, 9)]);
+  const result = plan(data, player, config({runLimit: 2, switchExtraRuns: 0}));
+  assert.equal(result.total, 16);
+  assert.deepEqual(result.shortfalls, []);
+  assert.equal(result.switches, 1);
+  assert.equal(result.switchSearch.alternative, null);
+});
+
+test('fewer switches still requires every target in the all-servants mode', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 999, 9), held(2, 987, 9), held(3, 998, 9)]);
+  const result = plan(data, player, config({mode: 'all', switchExtraRuns: 100, apBudget: 80}));
+  assert.deepEqual(result.shortfalls, []);
+  assert.equal(result.switchSearch.ceiling, 2);
+  assert.equal(result.switchSearch.alternative, null);
+});
+
+test('long blocks use real extra rounds to cut many swaps while matching every servant’s bond', () => {
+  const gaps = [518, 617, 96, 771, 254, 209, 260, 319, 206];
+  const data = catalog(gaps.map((_, i) => person(i + 1)));
+  const player = account(gaps.map((gap, i) => held(i + 1, 1000 - gap, 9)));
+  const settings = {quest: {bond: 20, ap: 40}, slots: [{}, {}, {}], runLimit: 200, maxCost: 3, exact: false, switchExtraRuns: 25};
+  const result = plan(data, player, config(settings));
+  const {alternative} = result.switchSearch;
+  assert.deepEqual([result.runs, result.switches], [56, 12]);
+  assert.deepEqual([alternative.runs, alternative.switches], [66, 2]);
+  assert.ok(alternative.steps.every((step) => step.runs > 0 && step.gains.length > 0));
+  assert.deepEqual(alternative.remaining, result.remaining);
+  assert.deepEqual(alternative.shortfalls, []);
+});
+
+test('a tighter extra-round cap still produces a valid intermediate rotation', () => {
+  const gaps = [518, 617, 96, 771, 254, 209, 260, 319, 206];
+  const data = catalog(gaps.map((_, i) => person(i + 1)));
+  const player = account(gaps.map((gap, i) => held(i + 1, 1000 - gap, 9)));
+  const settings = {quest: {bond: 20, ap: 40}, slots: [{}, {}, {}], runLimit: 200, maxCost: 3, exact: false};
+  const result = plan(data, player, config({...settings, switchExtraRuns: 3}));
+  const {alternative, ceiling} = result.switchSearch;
+  assert.equal(ceiling, 59);
+  assert.ok(alternative.runs <= ceiling);
+  assert.ok(alternative.switches <= 5);
+  assert.deepEqual(alternative.remaining, result.remaining);
+});
+
+test('permission to pass the goal applies only to the individually enabled pinned servant', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1490, 14, 15), held(2, 1491, 14, 15)]);
+  const settings = {level: 9, runLimit: 100, slots: [{servant: 1, allowFixed15: true}, {servant: 2}], finishLanterns: true};
+  const result = plan(data, player, config(settings));
+  assert.equal(result.runs, 1);
+  assert.equal(result.ap, 40);
+  assert.deepEqual(result.steps[0].gains, [[1, 10]]);
+  assert.deepEqual(result.steps.flatMap((row) => row.reached15), [1]);
+  assert.equal(result.steps.length, 1);
+});
+
+test('a mandatory manual lantern is fed only after capping, and the next stage fills the new rank', () => {
+  const data = catalog([person(1)]);
+  const player = account([held(1, 990, 9, 10)]);
+  const result = plan(data, player, config({mode: 'all', level: 9, slots: [{}],
+    manualLanterns: [{id: 1, maxLevel: 11, mustFinish: true}]}));
+  assert.equal(result.runs, 11);
+  assert.equal(result.total, 110);
+  assert.deepEqual(result.feeds, [{afterRun: 1, id: 1, level: 11, source: 'manual'}]);
+  assert.deepEqual(result.steps.map(({runs}) => runs), [1, 10]);
+  assert.equal(result.lanternPlan.complete, true);
+});
+
+test('optional manual lanterns need not be fed in all-target mode after the original goal is met', () => {
+  const data = catalog([person(1)]);
+  const result = plan(data, account([held(1, 1000, 10, 10)]), config({mode: 'all', level: 9,
+    manualLanterns: [{id: 1, maxLevel: 11, mustFinish: false}]}));
+  assert.equal(result.runs, 0);
+  assert.deepEqual(result.feeds, []);
+});
+
+test('auto allocation chooses a servant and keeps the compulsory target separate from the configured level', () => {
+  const data = catalog([person(1), person(2)]);
+  const result = plan(data, account([held(1, 1000, 10, 10), held(2, 970, 9, 10)]), config({mode: 'all',
+    level: 9, autoLanterns: 1, mustFinishAuto: true}));
+  assert.equal(result.runs, 10);
+  assert.equal(result.lanternPlan.autoSpent, 1);
+  assert.equal(result.lanternPlan.complete, true);
+  assert.deepEqual(result.feeds, [{afterRun: 0, id: 1, level: 11, source: 'auto'}]);
+});
+
+test('a second lantern waits for the first unlocked cap and reports the unmet quota within a short budget', () => {
+  const data = catalog([person(1)]);
+  const result = plan(data, account([held(1, 1000, 10, 10)]), config({level: 9, runLimit: 12, slots: [{}],
+    manualLanterns: [{id: 1, maxLevel: 12, mustFinish: true}]}));
+  assert.deepEqual(result.feeds, [{afterRun: 0, id: 1, level: 11, source: 'manual'}, {afterRun: 10, id: 1, level: 12, source: 'manual'}]);
+  assert.equal(result.lanternPlan.complete, false);
+  assert.deepEqual(result.lanternPlan.unmet, [{id: 1, gap: 80}]);
+  assert.equal(result.total, 120);
+});
+
+test('dream lanterns cannot unlock level 16 or bypass the current level-10 requirement', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1400, 14, 14), held(2, 500, 5, 5)]);
+  const auto = plan(data, player, config({runLimit: 20, autoLanterns: 2, mustFinishAuto: true}));
+  assert.equal(auto.lanternPlan.complete, false);
+  assert.equal(auto.lanternPlan.autoSpent, 1);
+  assert.deepEqual(auto.feeds, [{afterRun: 0, id: 1, level: 15, source: 'auto'}]);
+  assert.throws(() => plan(data, player, config({manualLanterns: [{id: 1, maxLevel: 16}]})), /Lv\.11–15/);
+  assert.throws(() => plan(data, player, config({manualLanterns: [{id: 2, maxLevel: 11}]})), /无法按指定羁绊上限规划/);
+});
+
+test('a checked pinned servant automatically gets permission to unlock up to level 15 without using the auto pool', () => {
+  const data = catalog([person(1)]);
+  const player = account([held(1, 1300, 13, 13)]);
+  const result = plan(data, player, config({level: 9, runLimit: 30, slots: [{servant: 1, allowFixed15: true}]}));
+  assert.deepEqual(result.feeds, [{afterRun: 0, id: 1, level: 14, source: 'manual'}, {afterRun: 10, id: 1, level: 15, source: 'manual'}]);
+  assert.equal(result.total, 200);
+  assert.equal(result.lanternPlan.autoSpent, 0);
+  assert.equal(result.lanternPlan.manualBudget, 2);
+});
+
+test('a personal maximum uses the captured cap and cannot be raised by the automatic pool', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1200, 12, 12), held(2, 1000, 10, 10)]);
+  const result = plan(data, player, config({level: 9, runLimit: 40, manualLanterns: [{id: 1, maxLevel: 13, mustFinish: true}],
+    autoLanterns: 2, mustFinishAuto: true}));
+  assert.deepEqual(result.feeds.filter(({id}) => id === 1), [{afterRun: 0, id: 1, level: 13, source: 'manual'}]);
+  assert.deepEqual(result.feeds.filter(({id}) => id === 2).map(({level}) => level), [11, 12]);
+  assert.equal(result.lanternPlan.manualBudget, 1);
+  assert.equal(result.lanternPlan.complete, true);
+  const alreadyUnlocked = plan(data, account([held(1, 1150, 11, 13)]), config({level: 9, runLimit: 40,
+    manualLanterns: [{id: 1, maxLevel: 12, mustFinish: true}]}));
+  assert.deepEqual(alreadyUnlocked.feeds, []);
+  assert.equal(alreadyUnlocked.total, 50);
+  assert.equal(alreadyUnlocked.lanternPlan.complete, true);
+});
+
+test('existing Bond 15 sources stack, including a capped auto-selected helper', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 1500, 15, 15), held(2, 1500, 15, 15), held(3)]);
+  const result = plan(data, player, config({quest: {bond: 100, ap: 40}, runLimit: 1,
+    slots: [{servant: 1}, {}, {}, {support: true}]}));
+  assert.equal(result.total, 150);
+  assert.deepEqual([...result.steps[0].bond15].sort(), [1, 2]);
+});
+
+test('after everyone caps, the recommendation maximizes raw bond and ignores legacy non-bond fillers', () => {
+  const data = {...catalog([person(1), person(2)], [card(11, [effect(50)])]), fillerCEs: [{id: 12, cost: 1, name: '补位礼装'}]};
+  const player = {...account([held(1, 1000, 10), held(2, 1000, 10)], [11]), fillerInventory: [{id: 12, levels: [0]}]};
+  const settings = {runLimit: 3, maxCost: 4, teaCount: 2, quest: {bond: 100, ap: 40}};
+  const runs = plan(data, player, config(settings));
+  assert.equal(runs.runs, 0);
+  assert.equal(runs.limit, 3);
+  assert.equal(runs.total, 0);
+  assert.deepEqual([...runs.steps[0].members].sort(), [1, 2]);
+  assert.deepEqual(runs.steps[0].cards.flat().filter(Boolean).map((item) => item.id), [11]);
+  assert.equal(runs.steps[0].rawBond, 210);
+  assert.equal(runs.steps[0].tea, false);
+  const all = plan(data, player, config({...settings, mode: 'all'}));
+  assert.equal(all.runs, 0);
+  assert.equal(all.steps[0].runs, 0);
+  assert.equal(all.steps[0].fillOnly, true);
+  assert.deepEqual(all.steps[0].reached, []);
+});
+
+test('automatic CEs are omitted if no recipient matches or the remaining gear already hits the rate cap', () => {
+  const party = [person(1), person(2)];
+  const cards = [card(11, [effect(50)]), card(12, [effect(150)]), card(13, [effect(900, 0, [2780])])];
+  const data = {...catalog(party, cards), rateCap: 100};
+  const player = account([held(1), held(2)], [11, 12, 13]);
+  for (const exact of [true, false]) {
+    const result = plan(data, player, config({exact, runLimit: 1, quest: {bond: 100, ap: 40}}));
+    assert.equal(result.total, 220);
+    assert.deepEqual(result.steps[0].cards.flat().filter(Boolean).map((item) => item.id), [12]);
+    assert.equal(result.steps[0].cost, 3);
+  }
+  const manual = plan(data, player, config({runLimit: 1, quest: {bond: 100, ap: 40}, slots: [{servant: 1, ce: '13:1'}, {}]}));
+  assert.equal(manual.steps[0].cards[0][0].id, 13);
+});
+
+test('the CN costume release flag governs the outfit trait even with a matching quest trait addition', () => {
+  const released = {...person(1, [2780]), cnCostumeTrait: true};
+  const unreleased = {...person(2, [2780]), cnCostumeTrait: false,
+    eventTraits: [{event: 7, limit: -1, traits: [2780]}]};
+  const data = catalog([released, unreleased], [card(11, [effect(500, 0, [2780])])]);
+  const player = account([held(1), held(2)], [11]);
+  const settings = config({runLimit: 1, quest: {bond: 100, ap: 40, event: 7}, slots: [{servant: 1}, {servant: 2}]});
+  const result = plan(data, player, settings);
+  assert.deepEqual(result.steps[0].gains, [[1, 150], [2, 100]]);
+  const noRecipient = plan(data, player, {...settings, slots: [{servant: 2}]});
+  assert.deepEqual(noRecipient.steps[0].cards, [[null, null]]);
+});
+
+test('a merged segment reports everyone who reached the planned goal in its rounds', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 885, 8, 10), held(2, 875, 8, 10)]);
+  const result = plan(data, player, config({level: 9, mode: 'all', slots: [{servant: 1}, {servant: 2}]}));
+  assert.equal(result.runs, 3);
+  assert.equal(result.steps.length, 1);
+  assert.deepEqual(result.steps[0].reached.sort(), [1, 2]);
+});
+
+test('equivalent CE classes retain distinct concrete owned IDs when rendered', () => {
+  const cards = [card(11, [effect(50)]), card(12, [effect(50)]), card(14, [effect(0, 50)]), card(15, [effect(0, 50)])];
+  const items = cards.map((ce) => ({...ce, level: 1, effects: ce.variants[1].own}));
+  assert.equal(groupCEs(items, false).length, 2);
+  const data = catalog([person(1), person(2), person(3)], cards);
+  const result = plan(data, account([held(1), held(2), held(3)], [11, 12]), config({
+    slots: [{}, {}, {}], runLimit: 1, quest: {bond: 250, ap: 40},
+  }));
+  const displayed = result.steps[0].cards.flat().filter(Boolean).map((ce) => ce.id).sort();
+  assert.deepEqual(displayed, [11, 12]);
+  assert.equal(result.total, 825);
+  assert.equal(result.proven, true);
+});
+
+test('a supplemented CE is eligible alongside owned CEs, and a slot can still be pinned', () => {
+  const data = catalog([person(1, [900]), person(2)], [card(11, [effect(500, 0, [900])]), card(12, [effect(50)])]);
+  const user = account([held(1), held(2)], [12]);
+  const input = {quest: {bond: 100, ap: 40}, runLimit: 1, slots: [{servant: 1}]};
+  assert.equal(plan(data, user, config(input)).total, 105);
+  const supplied = plan(data, user, config({...input, supplementedCEs: ['11:1']}));
+  assert.equal(supplied.total, 150);
+  assert.equal(supplied.steps[0].cards[0][0].id, 11);
+  assert.equal(plan(data, user, config({...input, supplementedCEs: ['11:1'], slots: [{servant: 1, ce: '12:1'}]})).total, 105);
+});
+
+test('a previously cached hidden CE is excluded from both sides of the formation', () => {
+  const hidden = 9408810;
+  const data = catalog([person(1)], [card(hidden, [effect(500)]), card(12, [effect(50)])]);
+  const settings = {quest: {bond: 100, ap: 40}, runLimit: 1, slots: [{servant: 1}, {support: true}]};
+  const result = plan(data, account([held(1)], [hidden, 12]), config({...settings, supplementedCEs: [`${hidden}:1`]}));
+  assert.equal(result.total, 110);
+  assert.throws(() => plan(data, account([held(1)], [hidden]), config({...settings, declaredCEs: [`${hidden}:1`],
+    slots: [{servant: 1, ce: `${hidden}:1`}, {support: true}],
+  })), /礼装不可用/);
+});
+
+test('the two event-only CEs in the picker are available only in their event', () => {
+  require('./catalog');
+  const cards = globalThis.BOND_CATALOG.ces.filter((ce) => [9408820, 9408830].includes(ce.id));
+  assert.equal(cards.length, 2);
+  for (const card of cards) {
+    assert.deepEqual(ceEffectsForQuest(card, 1, {event: 0}), []);
+    assert.deepEqual(ceEffectsForQuest(card, 1, {event: 80560}, true), []);
+    assert.deepEqual(ceEffectsForQuest(card, 1, {event: 80559, noBattle: true}, true), []);
+    assert.equal(ceEffectsForQuest(card, 1, {event: 80559, summaryOnly: true}).length, 1);
+    assert.equal(ceEffectsForQuest(card, 1, {event: 80559, summaryOnly: true}, true).length, 1);
+  }
+});
+
+test('event and field filters are both required; mixed CEs keep only the active effect', () => {
+  const regular = effect(50);
+  const conditional = {...effect(200), event: 80559, field: [123]};
+  const ce = card(11, [regular, conditional]);
+  assert.deepEqual(ceEffectsForQuest(ce, 1, {event: 0, field: [123]}), [regular]);
+  assert.deepEqual(ceEffectsForQuest(ce, 1, {event: 80559, summaryOnly: true}), [regular]);
+  assert.deepEqual(ceEffectsForQuest(ce, 1, {event: 80559, field: [123]}), [regular, conditional]);
+});
+
+test('rarity placeholders occupy the requested slots and charge only standard owned-slot COST', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1), held(2)]);
+  const settings = {maxCost: 26, runLimit: 1, quest: {bond: 100, ap: 40, grand: true}, grandMax: 1,
+    slots: [{servant: 1, ce: '-5:0', grand: true, rewardCe: '-4:0'}, {servant: 2, ce: '-5:0'}, {support: true, ce: '-3:0'}]};
+  const result = plan(data, player, config(settings));
+  assert.equal(result.steps[0].cost, 26);
+  assert.equal(result.total, 200);
+  assert.deepEqual(result.steps[0].cards.flat().filter(Boolean).map((ce) => ce.name), ['其它五星', '其它四星', '其它五星', '其它三星']);
+  assert.throws(() => plan(data, player, config({...settings, maxCost: 25})), /超过上限/);
+});
+
+test('Caster-only target counts and rotates only Casters, including the outstanding list', () => {
+  const data = catalog([{...person(1), classId: 5}, {...person(2), classId: 5}, {...person(3), classId: 1}]);
+  const user = account([held(1, 890, 8), held(2, 850, 8), held(3, 0)]);
+  const settings = {mode: 'all', level: 9, quest: {bond: 10, ap: 40, allowedClassIds: [5], classLabel: 'Caster'}};
+  const short = plan(data, user, config({...settings, apBudget: 40}));
+  assert.equal(short.eligible, 2);
+  assert.deepEqual(short.shortfalls.map(({id}) => id), [2]);
+  assert.deepEqual(new Set(short.steps[0].members), new Set([1, 2]));
+  const done = plan(data, user, config(settings));
+  assert.equal(done.runs, 5);
+  assert.deepEqual(done.shortfalls, []);
+  assert.throws(() => plan(data, user, config({...settings, slots: [{servant: 3}, {}]})), /限 Caster/);
+});
+
+test('AP-only budget takes account of remaining tea and can prove the optimum', () => {
+  const data = catalog([person(1)]);
+  const result = plan(data, account([held(1)]), config({runLimit: null, apBudget: 100, teaCount: 1, slots: [{}]}));
+  assert.equal(result.runs, 2);
+  assert.equal(result.ap, 80);
+  assert.equal(result.total, 30);
+  assert.equal(result.steps.filter((step) => step.tea).reduce((n, step) => n + step.runs, 0), 1);
+  assert.equal(result.proven, true);
+});
+
+test('all-target mode stops at the target while a higher cap remains open', () => {
+  const result = plan(catalog([person(1)]), account([held(1, 995, 9, 11)]), config({mode: 'all'}));
+  assert.equal(result.runs, 1);
+  assert.equal(result.shortfalls.length, 0);
+  assert.equal(result.proven, true);
+});
+
+test('a budget can be proven insufficient for the requested all-target plan', () => {
+  const result = plan(catalog([person(1)]), account([held(1, 950, 9)]), config({mode: 'all', apBudget: 80}));
+  assert.equal(result.shortfalls[0].gap, 30);
+  assert.equal(result.noGoalWithinBudget, true);
+});
+
+test('global search can find fewer rounds than maximizing the next round alone', () => {
+  const targeted = {...card(11, [effect(1000, 0, [900])]), cost: 2};
+  const data = catalog([person(1, [900]), person(2)], [targeted]);
+  const user = account([held(1, 900, 9), held(2, 920, 9)], [11]);
+  const settings = config({mode: 'all', maxCost: 3,
+    quest: {ap: 40, bond: 50, eventEffects: {2: [{...effect(-200), team: false}]}}});
+  const greedy = plan(data, user, {...settings, exact: false});
+  const optimum = plan(data, user, settings);
+  assert.equal(greedy.runs, 3);
+  assert.equal(optimum.runs, 2);
+  assert.equal(optimum.proven, true);
+});
+
+test('a single-clear phase stays at one run even when the selected budget permits more', () => {
+  const result = plan(catalog([person(1)]), account([held(1)]), config({
+    quest: {bond: 10, ap: 0, singleRun: true}, runLimit: null, apBudget: 120,
+  }));
+  assert.equal(result.limit, 1);
+  assert.equal(result.runs, 1);
+  assert.equal(result.ap, 0);
+});
+
+test('a story phase cannot gain bond from flat-value CEs', () => {
+  const data = catalog([person(1)], [card(11, [effect(0, 50)])]);
+  const result = plan(data, account([held(1)], [11]), config({
+    quest: {bond: 0, ap: 0, singleRun: true, noBattle: true},
+  }));
+  assert.equal(result.total, 0);
+  assert.equal(result.runs, 0);
+});
+
+test('a manual Grand lock keeps both CEs and only the regular one contributes COST', () => {
+  const data = catalog([person(1)], [card(11, [effect(50)]), {...card(12, [effect(0, 50)]), cost: 15}]);
+  const user = account([held(1)]);
+  for (const exact of [false, true]) {
+    const result = plan(data, user, config({quest: {bond: 100, ap: 40, grand: true}, runLimit: 1, maxCost: 2,
+      exact, grandMax: 1, declaredCEs: ['11:1', '12:1'], slots: [{servant: 1, grand: true, ce: '11:1', rewardCe: '12:1'}],
+    }));
+    assert.deepEqual(result.steps[0].grand, [0]);
+    assert.deepEqual(result.steps[0].cards[0].map((ce) => ce.id), [11, 12]);
+    assert.equal(result.steps[0].cost, 2);
+    assert.equal(result.total, 155);
+  }
+});
+
+test('a locked normal servant stays normal and a forbidden Grand lock is rejected', () => {
+  const data = catalog([person(1)], [card(11, [effect(50)]), card(12, [effect(0, 50)])]);
+  const user = account([{...held(1), grand: true}], [11, 12]);
+  const settings = {quest: {bond: 100, ap: 40, grand: true, grandPositions: [2]}, runLimit: 1, grandMax: 1};
+  assert.throws(() => plan(data, user, config({...settings, slots: [{servant: 1, grand: true}]})), /不支持冠位/);
+  const result = plan(data, user, config({...settings, quest: {...settings.quest, grandPositions: [1]}, slots: [{servant: 1}]}));
+  assert.deepEqual(result.steps[0].grand, []);
+});

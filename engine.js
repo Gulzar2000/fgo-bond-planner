@@ -1,0 +1,1377 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+'use strict';
+
+function createBondEngine() {
+  const integer = (value) => value === '' || value == null ? NaN : Number(value);
+  const valid = (value) => Number.isSafeInteger(value) && value >= 0;
+  const sum = (values) => values.reduce((a, b) => a + b, 0);
+  const threshold = (person, level) => level === 0 ? 0 : person.growth[level - 1];
+  const isSelectableCE = ({id}) => id !== 9408810; // 越过大洪水
+
+  function readCapture(raw, catalog) {
+    if (Array.isArray(raw) && raw.length === 1) raw = raw[0];
+    const body = raw?.cache?.replaced ?? raw?.mstData ?? raw;
+    const collection = body?.userSvtCollection;
+    if (!Array.isArray(collection)) throw new Error('没有找到 userSvtCollection，请选择完整、已解密的 toplogin JSON。');
+    const active = Array.isArray(body.userSvt) ? body.userSvt : [];
+    const activeById = new Map();
+    for (const card of active) {
+      const id = integer(card.svtId);
+      if (!valid(id) || (integer(card.status) & 4) !== 0) continue;
+      const previous = activeById.get(id);
+      if (!previous || integer(card.lv) > integer(previous.lv)) activeById.set(id, card);
+    }
+    const grand = new Set((Array.isArray(body.userSvtGrand) ? body.userSvtGrand : []).map((card) => integer(card.svtId)));
+    const knownServants = new Map(catalog.servants.map((person) => [person.id, person]));
+    const knownCEs = new Map(catalog.ces.filter(isSelectableCE).map((ce) => [ce.id, ce]));
+    const servants = new Map();
+    const ignored = {storage: 0, missing: 0, unknown: 0};
+    for (const row of collection) {
+      const id = integer(row.svtId);
+      if (integer(row.status) !== 2 || !valid(id)) continue;
+      const person = knownServants.get(id);
+      if (!person) {
+        if (id < 9000000 && activeById.has(id)) ignored.unknown++;
+        continue;
+      }
+      if (active.length && !activeById.has(id) && id !== 800100) {
+        ignored.storage++;
+        continue;
+      }
+      const points = integer(row.friendship);
+      const rank = integer(row.friendshipRank);
+      const exceed = integer(row.friendshipExceedCount);
+      if (![points, rank, exceed].every(valid)) {
+        ignored.missing++;
+        continue;
+      }
+      const maxRank = Math.max(rank, (id === 800100 ? 5 : 10) + exceed);
+      const card = activeById.get(id);
+      const limit = integer(card?.dispLimitCount);
+      const ascension = valid(limit) ? ([0, 0, 2, 4, 4][limit] ?? limit) : integer(card?.limitCount ?? row.maxLimitCount);
+      servants.set(id, {id, points, rank, maxRank, grand: grand.has(id),
+        ascension: person.variants[ascension] ? ascension : Math.max(0, Math.min(4, integer(row.maxLimitCount) || 0))});
+    }
+    if (!servants.size) throw new Error('没有找到可用从者的精确羁绊点数。需要包含 friendship 的完整登录抓包。');
+    const inventory = new Map();
+    const ownedCEIds = new Set();
+    for (const card of active) {
+      const id = integer(card.svtId);
+      if (!knownCEs.has(id) || (integer(card.status) & 4) !== 0) continue;
+      ownedCEIds.add(id);
+      const level = integer(card.limitCount);
+      if (!valid(level)) continue;
+      if (!inventory.has(id)) inventory.set(id, new Set());
+      inventory.get(id).add(level >= 4 ? 1 : 0);
+    }
+    for (const card of Array.isArray(body.userSvtStorage) ? body.userSvtStorage : []) {
+      const id = integer(card.svtId);
+      if (knownCEs.has(id) && (integer(card.status) & 4) === 0) ownedCEIds.add(id);
+    }
+    return {servants: [...servants.values()], inventory: [...inventory].map(([id, levels]) => ({id, levels: [...levels]})),
+      ownedCEIds: [...ownedCEIds], ignored};
+  }
+
+  const signed = (traits, value) => value < 0 ? !traits.has(-value) : traits.has(value);
+  const partial = (traits, values) => !values?.length || values.some((value) => signed(traits, value));
+  const fieldMatches = (effect, quest) => (!effect.event || effect.event === quest.event) &&
+    (!effect.field?.length || (!quest.summaryOnly || Array.isArray(quest.field)) && partial(quest.fieldSet, effect.field));
+  const wearerMatches = (effect, person) => partial(person, effect.wearer) && (!effect.wearerTrait || signed(person, effect.wearerTrait));
+  const targetMatches = (effect, person) => effect.groups?.length
+    ? effect.groups.some((group) => group.every((value) => signed(person, value))) : partial(person, effect.target);
+  const ceKey = (item) => `${item.id}:${item.level}`;
+  const otherCEs = [
+    ['五星', 12], ['四星', 9], ['三星', 5], ['二星', 3], ['一星', 1],
+  ].map(([rarity, cost], index) => ({id: index - 5, level: 0, name: `其它${rarity}`, cost, effects: [], other: true}));
+  const otherCEByKey = new Map(otherCEs.map((card) => [ceKey(card), card]));
+  const noTraits = new Set();
+
+  function ceEffectsForQuest(ce, level, quest, support = false) {
+    if (quest.noBattle) return [];
+    const context = quest.fieldSet ? quest : {...quest, fieldSet: new Set(quest.field ?? [])};
+    const effects = ce.variants?.[level]?.[support ? 'support' : 'own'] ?? [];
+    return effects.filter((effect) => fieldMatches(effect, context) &&
+      (!support || effect.team && wearerMatches(effect, noTraits)));
+  }
+
+  function deploymentTraits(person, ascension, quest) {
+    const variant = person.variants[ascension] ?? person.variants[4] ?? person.variants[0];
+    const traits = new Set(variant.traits);
+    for (const entry of person.eventTraits ?? []) {
+      if (quest.event === entry.event && (entry.limit === -1 || entry.limit === ascension)) {
+        for (const trait of entry.traits) traits.add(trait);
+      }
+    }
+    if (person.cnCostumeTrait === false) traits.delete(2780);
+    return traits;
+  }
+
+  function canDeploy(quest, person, ascension, traits = deploymentTraits(person, ascension, quest)) {
+    if (quest.allowedClassIds?.length && !quest.allowedClassIds.includes(person.classId)) return false;
+    return (quest.restrictions ?? []).every((r) => {
+      if (r.type !== 'individuality' || !r.values?.length || r.values.length === 1 && r.values[0] === 0) return true;
+      const has = r.values.some((trait) => traits.has(trait));
+      return r.range === 'equal' ? has : r.range === 'notEqual' ? !has : true;
+    });
+  }
+
+  function effectKey(effects) {
+    return JSON.stringify(effects.map((e) => [e.team, e.rate, e.flat, e.wearerTrait ?? 0,
+      e.wearer ?? [], e.target ?? [], e.groups ?? []]).map((v) => JSON.stringify(v)).sort());
+  }
+
+  function groupCEs(items, freeCost) {
+    const groups = new Map();
+    for (const item of items) {
+      const key = `${freeCost ? 0 : item.cost}|${effectKey(item.effects)}`;
+      if (!groups.has(key)) groups.set(key, {cost: freeCost ? 0 : item.cost, effects: item.effects, items: []});
+      groups.get(key).items.push(item);
+    }
+    for (const group of groups.values()) group.items.sort((a, b) => a.id - b.id || b.level - a.level);
+    return [...groups.values()];
+  }
+
+  function prepare(catalog, account, config) {
+    const {level, mode, maxCost, apBudget, runLimit, teaCount, multiplier} = config;
+    const quest = {...config.quest, fieldSet: new Set(config.quest.field ?? [])};
+    const cap = catalog.rateCap;
+    if (![quest.bond, quest.ap, level, maxCost, teaCount, multiplier].every(valid) ||
+        level < 1 || level > 16 || multiplier < 1 || multiplier > 3) throw new Error('请检查关卡、羁绊等级、COST 和茶壶设置。');
+    if ((apBudget != null && (!valid(apBudget) || !apBudget)) ||
+        (runLimit != null && (!valid(runLimit) || !runLimit))) throw new Error('AP 上限和指定局数须为正整数。');
+    if (mode === 'runs' && runLimit == null && !quest.singleRun && (apBudget == null || quest.ap === 0)) {
+      throw new Error(quest.ap === 0 ? '本关卡每局消耗 0 AP，请填写局数上限。' : '请填写局数上限或 AP 上限。');
+    }
+    const apRuns = apBudget != null && quest.ap > 0 ? Math.floor(apBudget / quest.ap) : Infinity;
+    const hardRunLimit = Math.min(apRuns, quest.singleRun ? 1 : Infinity);
+    const maxRuns = Math.min(hardRunLimit, mode === 'runs' ? (runLimit ?? Infinity) : Infinity);
+    const lockedIds = new Set();
+    const fixed15Ids = new Set();
+    const slots = config.slots.map((slot, index) => ({...slot, index}));
+    if (slots.length < 1 || slots.length > 6 || slots.filter((s) => s.support).length > 1) throw new Error('请检查队伍位置。');
+    const lockedGrandCount = slots.filter((slot) => slot.grand && !slot.support).length;
+    const grandMax = config.grandMax ?? 0;
+    if (!valid(grandMax) || grandMax > 5 || lockedGrandCount > grandMax) throw new Error('锁定冠位人数超过自有冠位上限。');
+    for (const slot of slots) {
+      if (slot.grand && !grandAllowed({quest}, slot.index)) throw new Error(`第 ${slot.index + 1} 位不支持冠位编成。`);
+      if (slot.grand && !slot.support && !slot.servant) throw new Error(`请先为第 ${slot.index + 1} 位锁定冠位从者。`);
+      if (slot.rewardCe && !slot.grand) throw new Error(`请先为第 ${slot.index + 1} 位开启冠位。`);
+      if (slot.support || !slot.servant) continue;
+      if (lockedIds.has(slot.servant)) throw new Error('锁定从者不能重复。');
+      lockedIds.add(slot.servant);
+      if (slot.allowFixed15) fixed15Ids.add(slot.servant);
+    }
+    const excludedServants = new Set(config.excludedServants);
+    const catalogPeople = new Map(catalog.servants.map((p) => [p.id, p]));
+    const people = [];
+    const missingThresholds = [];
+    const unsupported = [];
+    for (const restriction of quest.restrictions ?? []) {
+      if (!['individuality', 'activeGrandBoard', 'fixedSupportPosition', 'none'].includes(restriction.type)) unsupported.push(restriction.type);
+    }
+    if (quest.summaryOnly) unsupported.push('关卡仅有基础资料');
+    if (quest.fixedSupport && quest.supportPosition > 0 && !slots.some((slot) => slot.support && slot.index + 1 === quest.supportPosition)) {
+      throw new Error(`该关卡的助战位置是第 ${quest.supportPosition} 位。`);
+    }
+    if (quest.supportPosition < 0 && slots.some((slot) => slot.support)) throw new Error('该关卡禁止配置助战。');
+    for (const row of account.servants) {
+      const base = catalogPeople.get(row.id);
+      if (!base) continue;
+      const locked = lockedIds.has(row.id);
+      if (!locked && excludedServants.has(row.id)) continue;
+      const variant = base.variants[row.ascension] ?? base.variants[4] ?? base.variants[0];
+      const traits = deploymentTraits(base, row.ascension, quest);
+      if (!canDeploy(quest, base, row.ascension, traits)) {
+        if (locked) throw new Error(`${base.name} 不符合该关卡的${quest.classLabel ? `编成限制（限 ${quest.classLabel}）` : '编成限制'}。`);
+        continue;
+      }
+      const goal = threshold(base, level);
+      const unlocked = threshold(base, row.maxRank);
+      if (!valid(goal) || !valid(unlocked)) missingThresholds.push(base.name);
+      const lantern = row.maxRank > 10 && valid(unlocked) && row.points < unlocked;
+      const bond15 = threshold(base, 15);
+      const bond15Gap = row.rank >= 15 ? 0 : valid(bond15) ? Math.max(0, bond15 - row.points) : Infinity;
+      const allowFixed15 = fixed15Ids.has(row.id);
+      let normalCap = config.finishLanterns && lantern ? unlocked : Math.min(goal ?? 0, unlocked ?? 0);
+      if (locked && !allowFixed15 && config.level < 15 && bond15Gap > 0 && normalCap >= bond15) {
+        normalCap = threshold(base, 14);
+      }
+      const locked15Cap = allowFixed15 && valid(bond15) ? Math.min(bond15, unlocked ?? 0) : 0;
+      const requestedCap = Math.max(normalCap, locked15Cap);
+      const effects = config.eventBonus ? (quest.eventEffects?.[row.id] ?? []).filter((e) => fieldMatches(e, quest) && wearerMatches(e, traits)) : [];
+      people.push({...base, ...row, traits, cost: variant.cost, locked, effects, lantern, bond15Gap, allowFixed15,
+        gap: Math.max(0, (goal ?? 0) - row.points), room: Math.max(0, requestedCap - row.points)});
+    }
+    const personById = new Map(people.map((p, i) => [p.id, i]));
+    for (const slot of slots) if (slot.servant && !personById.has(slot.servant)) throw new Error('锁定从者当前不可上阵。');
+
+    const owned = new Set(account.inventory.flatMap((item) => item.levels.map((level) => ceKey({...item, level}))));
+    for (const key of config.supplementedCEs ?? []) owned.add(key);
+    const declared = new Set(config.declaredCEs ?? []);
+    const ownItems = [];
+    const supportItems = [];
+    for (const ce of catalog.ces) {
+      if (!isSelectableCE(ce)) continue;
+      for (const levelIndex of [0, 1]) {
+        const variant = ce.variants[levelIndex];
+        if (!variant) continue;
+        const item = {id: ce.id, identity: ce.identity ?? ce.id, level: levelIndex, name: ce.name, cost: ce.cost};
+        const own = ceEffectsForQuest(ce, levelIndex, quest);
+        const support = ceEffectsForQuest(ce, levelIndex, quest, true);
+        const isOwned = owned.has(ceKey(item));
+        if (own.length && (isOwned || declared.has(ceKey(item)))) ownItems.push({...item, effects: own, isOwned});
+        if ((!config.onlyCnSupport || ce.cn) && support.length) supportItems.push({...item, effects: support});
+      }
+    }
+    const ownMap = new Map(ownItems.map((i) => [ceKey(i), i]));
+    const supportMap = new Map(supportItems.map((i) => [ceKey(i), i]));
+    let fixedCost = 0;
+    const fixedIds = new Set();
+    const fixedSupportIds = new Set();
+    for (const slot of slots) {
+      if (slot.servant) fixedCost += people[personById.get(slot.servant)].cost;
+      for (const [field, key, reward] of [['lock', slot.ce, false], ['rewardLock', slot.rewardCe, true]]) {
+        if (!key) continue;
+        const card = otherCEByKey.get(key) ?? (slot.support ? supportMap : ownMap).get(key);
+        if (!card) throw new Error(`第 ${slot.index + 1} 位锁定的礼装不可用。`);
+        if (!card.other) {
+          const identities = slot.support ? fixedSupportIds : fixedIds;
+          if (identities.has(card.identity)) throw new Error('锁定的礼装重复，或属于同一受限系列。');
+          identities.add(card.identity);
+        }
+        slot[field] = card;
+        if (!slot.support && !reward) fixedCost += card.cost;
+      }
+    }
+    if (fixedCost > maxCost) throw new Error(`锁定编成的 COST 已达到 ${fixedCost}，超过上限。`);
+    const freeItems = ownItems.filter((i) => i.isOwned && i.effects.length && !fixedIds.has(i.identity));
+    const ownGroups = groupCEs(freeItems, false);
+    const freeGroups = groupCEs(freeItems, true);
+    const supportGroups = groupCEs(supportItems.filter((i) => i.effects.length), true);
+    const availableSlots = slots.filter((s) => !s.support && !s.servant).length;
+    const eligible = people.map((p) => p.locked || availableSlots > 0 && p.cost + fixedCost <= maxCost);
+    const initial = people.map((p, i) => eligible[i] ? p.room : 0);
+    const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
+    const supportFront = slots.some((s) => s.support && s.index < 3);
+    const ownSlots = slots.length - slots.filter((s) => s.support).length;
+    return {config, quest, cap, maxRuns, hardRunLimit, slots, people, personById, initial, targets, eligible, lockedIds, lockedGrandCount, grandMax,
+      ownGroups, freeGroups, supportGroups, ownSlots, missingThresholds, unsupported, supportFront};
+  }
+
+  function contribution(effects, wearer, recipients, wearerIndex) {
+    return recipients.map((target, index) => {
+      let rate = 0, flat = 0;
+      if (target) for (const effect of effects) {
+        if ((!effect.team && index !== wearerIndex) || !wearerMatches(effect, wearer) || !targetMatches(effect, target.traits)) continue;
+        rate += effect.rate;
+        flat += effect.flat;
+      }
+      return [rate, flat];
+    });
+  }
+
+  const bond15Rate = 250;
+
+  function gained(ctx, remaining, member) {
+    return ctx.initial[member] - remaining[member];
+  }
+
+  function activeBond15(ctx, remaining, member) {
+    return gained(ctx, remaining, member) >= ctx.people[member].bond15Gap;
+  }
+
+  function bond15Members(ctx, team, remaining) {
+    return team.filter((member) => member != null && activeBond15(ctx, remaining, member));
+  }
+
+  function resultFor(ctx, team, rates, flats, bonus) {
+    return team.map((member, i) => {
+      if (member == null || ctx.quest.noBattle || ctx.quest.bond === 0) return 0;
+      const front = ctx.config.frontBonus ? (i < 3 ? 200 : 0) + (ctx.supportFront ? 40 : 0) : 0;
+      const steppedBase = Math.floor(ctx.quest.bond * (1000 + front) / 1000);
+      return Math.max(0, Math.floor(steppedBase * (1000 + Math.min(ctx.cap, rates[i] + bonus)) / 1000) + flats[i]);
+    });
+  }
+
+  function credits(team, raw, remaining, multiplier, scoreRoom = remaining) {
+    return sum(team.map((member, i) => member == null ? 0 : Math.min(scoreRoom[member], raw[i] * multiplier)));
+  }
+
+  function matchGear(choices) {
+    const assigned = Array(choices.length).fill(null);
+    const used = new Set();
+    const indices = choices.map((choice, index) => ({choice, index}))
+      .filter(({choice}) => choice).sort((a, b) => a.choice.items.length - b.choice.items.length);
+    function assign(pos) {
+      if (pos === indices.length) return true;
+      const {choice, index} = indices[pos];
+      for (const card of choice.items) {
+        const key = card.other ? null : `${choice.support ? 's' : 'o'}:${card.identity}`;
+        if (key !== null && used.has(key)) continue;
+        if (key !== null) used.add(key);
+        assigned[index] = card;
+        if (assign(pos + 1)) return true;
+        if (key !== null) used.delete(key);
+      }
+      return false;
+    }
+    if (!assign(0)) return null;
+    return assigned;
+  }
+
+  function grandAllowed(ctx, i) {
+    return ctx.quest.grand && (!ctx.quest.grandPositions?.length || ctx.quest.grandPositions.includes(i + 1));
+  }
+
+  function buildLoadout(ctx, team, grandSlots) {
+    const recipients = team.map((member) => member == null ? null : ctx.people[member]);
+    const base = recipients.map(() => [0, 0]);
+    const gear = [];
+    for (const [i, slot] of ctx.slots.entries()) {
+      const wearer = recipients[i];
+      if (!wearer && !slot.support) continue;
+      const traits = wearer?.traits ?? new Set();
+      for (const [p, pair] of contribution(wearer?.effects ?? [], traits, recipients, i).entries()) {
+        base[p][0] += pair[0];
+        base[p][1] += pair[1];
+      }
+      function position(groups, lock, reward) {
+        const pool = lock ? [{...lock, cost: slot.support || reward ? 0 : lock.cost, items: [lock]}] : groups;
+        const options = pool.map((group) => ({cost: group.cost, items: group.items, support: slot.support,
+          vector: contribution(group.effects, traits, recipients, i)}))
+          .filter((option) => lock || option.vector.some(([rate, flat]) => rate > 0 || flat > 0));
+        if (!lock) options.push(null);
+        gear.push({i, reward, options, locked: Boolean(lock)});
+      }
+      position(slot.support ? ctx.supportGroups : ctx.ownGroups, slot.lock, false);
+      if (grandSlots.has(i)) position(slot.support ? ctx.supportGroups : ctx.freeGroups, slot.rewardLock, true);
+    }
+    const cost = sum(recipients.map((wearer) => wearer?.cost ?? 0));
+    return {gear, base, cost};
+  }
+
+  const nextGear = (state, option) => option ? {
+    cost: state.cost + option.cost,
+    rates: state.rates.map((value, i) => value + option.vector[i][0]),
+    flats: state.flats.map((value, i) => value + option.vector[i][1]),
+    choices: [...state.choices, option],
+  } : {...state, choices: [...state.choices, null]};
+
+  function concreteTeam(ctx, team, gear, state, cards) {
+    const equipped = ctx.slots.map(() => [null, null]);
+    const automaticGear = [];
+    gear.forEach(({i, reward, locked}, index) => {
+      const position = Number(reward);
+      equipped[i][position] = cards[index];
+      if (!locked && cards[index]) {
+        const {vector, cost} = state.choices[index];
+        automaticGear.push({i, position, vector, cost});
+      }
+    });
+    return {members: team, equipped, grand: gear.filter((slot) => slot.reward).map((slot) => slot.i),
+      cost: state.cost, rates: state.rates, flats: state.flats, automaticGear,
+      filledServants: team.filter((member) => member != null).length, filledCEs: cards.filter(Boolean).length};
+  }
+
+  function scoreTeam(ctx, team, remaining) {
+    const bond15 = bond15Members(ctx, team.members, remaining);
+    return {...team, bond15, raw: resultFor(ctx, team.members, team.rates, team.flats, bond15.length * bond15Rate)};
+  }
+
+  function optimizeGear(ctx, team, grand, remaining, scoreRoom, multiplier, fillOnly) {
+    const {gear, base, cost} = buildLoadout(ctx, team, grand);
+    if (cost > ctx.config.maxCost) return null;
+    const bonus = bond15Members(ctx, team, remaining).length * bond15Rate;
+    let states = [{cost, rates: base.map((v) => v[0]), flats: base.map((v) => v[1]), choices: [], score: 0}];
+    for (const [index, slot] of gear.entries()) {
+      const next = [];
+      for (const state of states) for (const option of slot.options) {
+        if (state.cost + (option?.cost ?? 0) > ctx.config.maxCost) continue;
+        const draft = nextGear(state, option);
+        const raw = resultFor(ctx, team, draft.rates, draft.flats, bonus);
+        draft.score = fillOnly ? 0 : credits(team, raw, remaining, multiplier, scoreRoom);
+        draft.extra = fillOnly ? 0 : credits(team, raw, remaining, multiplier);
+        draft.rawScore = sum(raw);
+        draft.filled = draft.choices.filter(Boolean).length;
+        next.push(draft);
+      }
+      const final = index === gear.length - 1;
+      next.sort((a, b) => b.score - a.score || b.extra - a.extra || b.rawScore - a.rawScore || b.filled - a.filled ||
+        (final ? b.cost - a.cost : a.cost - b.cost));
+      states = [];
+      const seen = new Set();
+      for (const item of next) {
+        const chosen = item.choices.filter(Boolean).map((c) => ceKey(c.items[0]) + (c.support ? 's' : 'o')).sort();
+        const key = `${item.cost}|${item.rates}|${item.flats}|${chosen}`;
+        if (seen.has(key) || !matchGear(item.choices)) continue;
+        seen.add(key);
+        states.push(item);
+        if (states.length === 24) break;
+      }
+    }
+    if (!states.length) return null;
+    return scoreTeam(ctx, concreteTeam(ctx, team, gear, states[0], matchGear(states[0].choices)), remaining);
+  }
+
+  function targetRoom(ctx, remaining) {
+    const targets = ctx.rotationGoals ?? ctx.targets;
+    return remaining.map((room, i) => Math.min(room, Math.max(0, targets[i] - ctx.initial[i] + room)));
+  }
+
+  function teamTemplates(ctx, remaining, scoreRoom, fillOnly) {
+    const pool = ctx.people.map((person, i) => ({person, i}))
+      .filter(({person, i}) => !person.locked && ctx.eligible[i]);
+    const fixed = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
+    const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
+    const fixedCost = sum(ctx.slots.map((s, i) => (fixed[i] == null ? 0 : ctx.people[fixed[i]].cost) + (s.support ? 0 : s.lock?.cost ?? 0)));
+    const estimates = new Map(pool.map(({person, i}) => {
+      const targeted = [...ctx.ownGroups, ...ctx.supportGroups].map((g) => sum(g.effects.map((e) =>
+        targetMatches(e, person.traits) ? e.rate + e.flat * 1000 / Math.max(ctx.quest.bond, 1) : 0)));
+      const affinity = sum(targeted.sort((a, b) => b - a).slice(0, 4));
+      const eventRate = sum(person.effects.map((e) => e.rate + e.flat * 1000 / Math.max(ctx.quest.bond, 1)));
+      const estimate = ctx.quest.bond * (1.4 + (affinity + eventRate) / 1000);
+      const partyBoost = activeBond15(ctx, remaining, i) ? ctx.quest.bond * bond15Rate / 1000 : 0;
+      return [i, (fillOnly ? estimate : Math.min(scoreRoom[i], estimate) + 0.015 * Math.min(remaining[i], estimate)) + partyBoost];
+    }));
+    const templates = new Map();
+    const cheapest = (a, b) => a.person.cost - b.person.cost;
+    const largestGap = (a, b) => scoreRoom[b.i] - scoreRoom[a.i];
+    for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const preferLarge of [false, true]) {
+      const order = [...pool].sort((a, b) =>
+        estimates.get(b.i) / (1 + costBias * b.person.cost) - estimates.get(a.i) / (1 + costBias * a.person.cost) ||
+        (preferLarge ? largestGap(a, b) : cheapest(a, b)) || a.person.id - b.person.id);
+      const team = [...fixed];
+      const used = new Set();
+      let cost = fixedCost;
+      const slots = [...open].sort((a, b) => Number(!!ctx.slots[b].lock) - Number(!!ctx.slots[a].lock) || a - b);
+      for (const [n, pos] of slots.entries()) {
+        const mandatory = slots.slice(n + 1).filter((i) => ctx.slots[i].lock).length;
+        const chosen = order.find(({person, i}) => {
+          if (used.has(i) || cost + person.cost > ctx.config.maxCost) return false;
+          const reserves = mandatory ? pool.filter((entry) => entry.i !== i && !used.has(entry.i)).sort(cheapest).slice(0, mandatory) : [];
+          return reserves.length === mandatory && cost + person.cost + sum(reserves.map((r) => r.person.cost)) <= ctx.config.maxCost;
+        });
+        if (!chosen) continue;
+        team[pos] = chosen.i;
+        cost += chosen.person.cost;
+        used.add(chosen.i);
+      }
+      if (open.some((pos) => ctx.slots[pos].lock && team[pos] == null)) continue;
+      templates.set(team.join(','), team);
+    }
+    for (const team of [...templates.values()]) {
+      const removable = open.filter((pos) => !ctx.slots[pos].lock && team[pos] != null)
+        .sort((a, b) => estimates.get(team[a]) - estimates.get(team[b]));
+      for (const pos of removable.slice(0, 2)) {
+        const smaller = [...team];
+        smaller[pos] = null;
+        templates.set(smaller.join(','), smaller);
+      }
+    }
+    return [...templates.values()];
+  }
+
+  function selectTeam(ctx, remaining, scoreRoom, multiplier, fillOnly = false) {
+    let best = null;
+    let bestScore = 0;
+    let bestExtra = 0;
+    for (const team of teamTemplates(ctx, remaining, scoreRoom, fillOnly)) {
+      const grand = new Set(ctx.slots.filter((slot) => slot.grand).map((slot) => slot.index));
+      let grandCount = ctx.lockedGrandCount;
+      for (const [i, slot] of ctx.slots.entries()) {
+        if (slot.grand || slot.support || slot.servant || !grandAllowed(ctx, i)) continue;
+        const member = team[i];
+        if (member != null && ctx.people[member].grand && grandCount < ctx.grandMax) {
+          grand.add(i);
+          grandCount++;
+        }
+      }
+      const candidate = optimizeGear(ctx, team, grand, remaining, scoreRoom, multiplier, fillOnly);
+      if (!candidate) continue;
+      const score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
+      const extra = fillOnly ? 0 : credits(team, candidate.raw, remaining, multiplier);
+      if (!best || score > bestScore || score === bestScore && (extra > bestExtra ||
+          extra === bestExtra && (sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0)) {
+        best = candidate;
+        bestScore = score;
+        bestExtra = extra;
+      }
+    }
+    return best;
+  }
+
+  function compareFill(a, b) {
+    return a.filledServants - b.filledServants || a.filledCEs - b.filledCEs || a.cost - b.cost;
+  }
+
+  function play(ctx, team, remaining, multiplier, repeats) {
+    const next = [...remaining];
+    const gains = [];
+    team.members.forEach((member, i) => {
+      if (member == null) return;
+      const gain = Math.min(next[member], team.raw[i] * multiplier * repeats);
+      next[member] -= gain;
+      if (gain) gains.push([ctx.people[member].id, gain]);
+    });
+    return {next, gains};
+  }
+
+  function rowEquipment(ctx, team) {
+    const cards = team.equipped.map((pair) => pair.map((ce) => ce ? {id: ce.id, name: ce.name, level: ce.level} : null));
+    let {cost, rates, flats} = team;
+    const bonus = team.bond15.length * bond15Rate;
+    for (const gear of [...team.automaticGear].sort((a, b) => b.cost - a.cost)) {
+      const nextRates = rates.map((value, i) => value - gear.vector[i][0]);
+      const nextFlats = flats.map((value, i) => value - gear.vector[i][1]);
+      const without = resultFor(ctx, team.members, nextRates, nextFlats, bonus);
+      if (!without.every((raw, i) => raw === team.raw[i])) continue;
+      cards[gear.i][gear.position] = null;
+      rates = nextRates;
+      flats = nextFlats;
+      cost -= gear.cost;
+    }
+    return {cards, cost};
+  }
+
+  function rowFor(ctx, team, played, before, runs, tea) {
+    const equipment = rowEquipment(ctx, team);
+    const reached = [];
+    const reached15 = [];
+    for (const member of team.members) {
+      if (member == null) continue;
+      const previous = gained(ctx, before, member);
+      const current = gained(ctx, played.next, member);
+      if (previous < ctx.targets[member] && current >= ctx.targets[member]) reached.push(ctx.people[member].id);
+      const {bond15Gap, id} = ctx.people[member];
+      if (previous < bond15Gap && current >= bond15Gap) reached15.push(id);
+    }
+    return {runs, tea, ...equipment, gains: played.gains, grand: team.grand, reached, reached15, rawBond: sum(team.raw),
+      bond15: team.bond15.map((i) => ctx.people[i].id),
+      members: team.members.map((i) => i == null ? null : ctx.people[i].id)};
+  }
+
+  function greedy(ctx, progress, policy) {
+    let remaining = [...ctx.initial];
+    let tea = ctx.config.teaCount;
+    let runs = 0;
+    let total = 0;
+    let stalled = false;
+    const steps = [];
+    let previousTeam = null;
+    while (runs < ctx.maxRuns) {
+      if (policy && Date.now() >= policy.deadline) return null;
+      const room = ctx.config.mode === 'all' ? targetRoom(ctx, remaining) : remaining;
+      if (!room.some(Boolean)) break;
+      let useTea = tea > 0 && ctx.config.multiplier > 1;
+      let multiplier = useTea ? ctx.config.multiplier : 1;
+      const horizon = policy ? Math.min(policy.block, ctx.maxRuns - runs, useTea ? tea : Infinity) : 1;
+      let team = selectTeam(ctx, remaining, room, multiplier * horizon);
+      if (policy && previousTeam && team) {
+        const continued = scoreTeam(ctx, previousTeam, remaining);
+        const rate = multiplier * horizon;
+        const available = credits(continued.members, continued.raw, remaining, rate, room);
+        if (available > 0 && available >= policy.keep * credits(team.members, team.raw, remaining, rate, room)) team = continued;
+      }
+      if (!team || credits(team.members, team.raw, remaining, multiplier, room) <= 0) { stalled = true; break; }
+      if (useTea && credits(team.members, team.raw, remaining, multiplier, room) === credits(team.members, team.raw, remaining, 1, room)) {
+        useTea = false;
+        multiplier = 1;
+      }
+      let repeats = Math.min(ctx.maxRuns - runs, useTea ? tea : Infinity, policy?.block ?? Infinity);
+      let usefulRuns = 0;
+      team.members.forEach((member, i) => {
+        if (member == null || !team.raw[i] || !remaining[member]) return;
+        const activeRoom = room[member] || remaining[member];
+        const gainPerRun = team.raw[i] * multiplier;
+        if (policy) usefulRuns = Math.max(usefulRuns, Math.ceil(room[member] / gainPerRun));
+        else repeats = Math.min(repeats, Math.max(1, Math.floor(activeRoom / gainPerRun)));
+        const until15 = ctx.people[member].bond15Gap - gained(ctx, remaining, member);
+        if (until15 > 0 && until15 <= remaining[member]) repeats = Math.min(repeats, Math.ceil(until15 / gainPerRun));
+      });
+      if (policy) repeats = Math.min(repeats, usefulRuns);
+      const played = play(ctx, team, remaining, multiplier, repeats);
+      steps.push(rowFor(ctx, team, played, remaining, repeats, useTea));
+      remaining = played.next;
+      previousTeam = team;
+      if (useTea) tea -= repeats;
+      runs += repeats;
+      total += sum(played.gains.map((gain) => gain[1]));
+      if (steps.length % 4 === 0) progress?.({runs, total, segments: steps.length});
+    }
+    return {steps, runs, total, remaining, stalled};
+  }
+
+  function formationKey(row) {
+    return JSON.stringify([row.members, row.grand, row.cards.map((slot) => slot.map((ce) => ce ? [ce.id, ce.level] : null))]);
+  }
+
+  function countSwitches(steps) {
+    let previous = null;
+    let switches = 0;
+    for (const row of steps) {
+      if (!row.runs) continue;
+      const team = formationKey(row);
+      if (previous !== null && previous !== team) switches++;
+      previous = team;
+    }
+    return switches;
+  }
+
+  function completed(ctx, result) {
+    return (ctx.rotationGoals ?? ctx.targets).every((target, i) => target <= gained(ctx, result.remaining, i));
+  }
+
+  function loadSavedFormation(ctx, row) {
+    const members = row.members.map((id) => ctx.personById.get(id) ?? null);
+    const {gear, base, cost} = buildLoadout(ctx, members, new Set(row.grand));
+    let state = {cost, rates: base.map(([rate]) => rate), flats: base.map(([, flat]) => flat), choices: []};
+    const cards = [];
+    for (const {i, reward, options} of gear) {
+      const card = row.cards[i][Number(reward)];
+      const option = card && options.find((choice) => choice?.items.some((item) => item.id === card.id && item.level === card.level));
+      if (card && !option) return null;
+      state = nextGear(state, option);
+      cards.push(card);
+    }
+    return concreteTeam(ctx, members, gear, state, cards);
+  }
+
+  function addScheduledRuns(ctx, state, entry, deadline) {
+    let left = entry.runs;
+    let added = 0;
+    while (left > 0 && state.runs < ctx.maxRuns) {
+      if (Date.now() >= deadline) return -1;
+      const useTea = entry.tea && state.tea > 0;
+      const multiplier = useTea ? ctx.config.multiplier : 1;
+      const room = targetRoom(ctx, state.remaining);
+      const team = scoreTeam(ctx, entry.team, state.remaining);
+      let useful = 0;
+      let batch = Math.min(left, ctx.maxRuns - state.runs, useTea ? state.tea : Infinity);
+      team.members.forEach((member, i) => {
+        if (member == null || !team.raw[i]) return;
+        const perRun = team.raw[i] * multiplier;
+        useful = Math.max(useful, Math.ceil(room[member] / perRun));
+        const until15 = ctx.people[member].bond15Gap - gained(ctx, state.remaining, member);
+        if (until15 > 0 && until15 <= state.remaining[member]) batch = Math.min(batch, Math.ceil(until15 / perRun));
+      });
+      batch = Math.min(batch, useful);
+      if (!batch) break;
+      const played = play(ctx, team, state.remaining, multiplier, batch);
+      state.steps.push(rowFor(ctx, team, played, state.remaining, batch, useTea));
+      state.remaining = played.next;
+      state.lastTeam = entry.team;
+      state.runs += batch;
+      state.total += sum(played.gains.map(([, gain]) => gain));
+      if (useTea) state.tea -= batch;
+      left -= batch;
+      added += batch;
+    }
+    return added;
+  }
+
+  function newScheduleState(ctx) {
+    return {steps: [], remaining: [...ctx.initial], total: 0, runs: 0, tea: ctx.config.teaCount, lastTeam: null, stalled: false};
+  }
+
+  function replaySchedule(ctx, schedule, deadline, prefixRuns = Infinity) {
+    const state = newScheduleState(ctx);
+    let prefixLeft = prefixRuns;
+    for (const entry of schedule) {
+      if (state.runs >= ctx.maxRuns || !prefixLeft) break;
+      const runs = Math.min(entry.runs, prefixLeft);
+      if (addScheduledRuns(ctx, state, {...entry, runs}, deadline) < 0) return null;
+      prefixLeft -= runs;
+    }
+    return state;
+  }
+
+  function repairSchedule(ctx, state, teams, deadline) {
+    const tail = [];
+    while (state.runs < ctx.maxRuns) {
+      if (Date.now() >= deadline) return null;
+      const room = targetRoom(ctx, state.remaining);
+      if (!room.some(Boolean)) break;
+      const tea = state.tea > 0 && ctx.config.multiplier > 1;
+      const multiplier = tea ? ctx.config.multiplier : 1;
+      const span = Math.min(ctx.maxRuns - state.runs, tea ? state.tea : Infinity);
+      let best;
+      let bestScore = 0;
+      for (const team of teams) {
+        const scored = scoreTeam(ctx, team, state.remaining);
+        const gain = credits(scored.members, scored.raw, state.remaining, multiplier * span, room);
+        if (gain > bestScore || gain > 0 && gain === bestScore && team === state.lastTeam) {
+          best = team;
+          bestScore = gain;
+        }
+      }
+      if (!best) break;
+      const entry = {team: best, tea, runs: span};
+      const added = addScheduledRuns(ctx, state, entry, deadline);
+      if (added < 0) return null;
+      if (!added) break;
+      tail.push({...entry, runs: added});
+    }
+    return tail;
+  }
+
+  function joinExistingBlocks(schedule, tail) {
+    const joined = [...schedule];
+    for (const entry of tail) {
+      const index = joined.findLastIndex((block) => block.team === entry.team && block.tea === entry.tea);
+      if (index < 0) joined.push(entry);
+      else joined[index] = {...joined[index], runs: joined[index].runs + entry.runs};
+    }
+    return joined;
+  }
+
+  function savedSchedule(ctx, baseline, deadline) {
+    const teams = new Map();
+    const schedule = [];
+    for (const row of baseline.steps) {
+      if (!row.runs) continue;
+      if (Date.now() >= deadline) return;
+      const key = formationKey(row);
+      if (!teams.has(key)) teams.set(key, loadSavedFormation(ctx, row));
+      const team = teams.get(key);
+      if (!team) return;
+      schedule.push({team, tea: row.tea, runs: row.runs});
+    }
+    return {teams: [...teams.values()], schedule};
+  }
+
+  function planWithBlocks(ctx, teams, switchWeight, deadline, prefix) {
+    const state = prefix ? {...prefix, steps: [...prefix.steps], remaining: [...prefix.remaining]} : newScheduleState(ctx);
+    while (state.runs < ctx.maxRuns && !completed(ctx, state)) {
+      if (Date.now() >= deadline) return null;
+      const room = targetRoom(ctx, state.remaining);
+      const tea = state.tea > 0 && ctx.config.multiplier > 1;
+      const multiplier = tea ? ctx.config.multiplier : 1;
+      // Rank formations by a useful block rather than the remaining allowance.
+      // Applying it still respects the cap, so the same policy can be retried under tighter limits.
+      const horizon = tea ? state.tea : Infinity;
+      let best;
+      for (const template of teams) {
+        const team = scoreTeam(ctx, template, state.remaining);
+        const spans = new Set(team.members.flatMap((member, i) => member != null && room[member] && team.raw[i]
+          ? [Math.min(horizon, Math.ceil(room[member] / (team.raw[i] * multiplier)))] : []));
+        for (const span of spans) {
+          const gain = credits(team.members, team.raw, state.remaining, span * multiplier, room);
+          const cost = template === state.lastTeam ? 0 : switchWeight;
+          const score = gain / (span + cost);
+          if (!best || score > best.score || score === best.score && gain > best.gain) {
+            best = {team: template, runs: span, tea, score, gain};
+          }
+        }
+      }
+      if (!best) break;
+      const applied = addScheduledRuns(ctx, state, best, deadline);
+      if (applied < 0) return null;
+      if (!applied) break;
+    }
+    return state;
+  }
+
+  function searchBlockPlans(ctx, saved, baselineRuns, accept, deadline) {
+    const prefixStates = new Map();
+    const policies = [
+      [0, 10], [0, 22], [0.5, 10], [0.75, 12], [0.9, 18], [0, 14], [0.95, 24],
+      [0.35, 7], [0.65, 18], [0.82, 24], [0, 3], [0, 16], [0, 20], [0, 18], [0, 6], [0, 28],
+    ];
+    for (const [fraction, weight] of policies) {
+      if (Date.now() >= deadline) break;
+      const runs = Math.floor(fraction * baselineRuns);
+      if (runs && !prefixStates.has(runs)) {
+        const state = replaySchedule(ctx, saved.schedule, deadline, runs);
+        if (!state) break;
+        prefixStates.set(runs, state);
+      }
+      const candidate = planWithBlocks(ctx, saved.teams, weight, deadline, prefixStates.get(runs));
+      if (!candidate) break;
+      accept(candidate);
+    }
+  }
+
+  function simplifySchedule(ctx, originalSchedule, teams, accept, deadline) {
+    let schedule = originalSchedule;
+    for (let pass = 0; pass < 25 && Date.now() < deadline; pass++) {
+      const blocks = [];
+      for (const [index, entry] of schedule.entries()) {
+        const last = blocks.at(-1);
+        if (last?.team === entry.team) {
+          last.end++;
+          last.runs += entry.runs;
+        } else {
+          blocks.push({team: entry.team, start: index, end: index + 1, runs: entry.runs});
+        }
+      }
+      let next;
+      const byLength = blocks.map((block, index) => ({block, index})).sort((a, b) => a.block.runs - b.block.runs);
+      for (const {block, index} of byLength) {
+        for (const replacement of new Set([blocks[index - 1]?.team, blocks[index + 1]?.team])) {
+          if (!replacement) continue;
+          const candidate = schedule.map((entry, i) => i >= block.start && i < block.end ? {...entry, team: replacement} : entry);
+          const replay = replaySchedule(ctx, candidate, deadline);
+          if (!replay) return;
+          const tail = repairSchedule(ctx, replay, teams, deadline);
+          if (!tail) return;
+          if (accept(replay)) next = [...candidate, ...tail];
+          if (tail.length && completed(ctx, replay)) {
+            const joined = joinExistingBlocks(candidate, tail);
+            const compact = replaySchedule(ctx, joined, deadline);
+            if (!compact) return;
+            if (accept(compact)) next = joined;
+          }
+        }
+      }
+      if (!next) return;
+      schedule = next;
+    }
+  }
+
+  function exactFewestSwitches(ctx, deadline) {
+    if (ctx.maxRuns > 20) return null;
+    let work = 0;
+    let interrupted = false;
+    const stop = () => interrupted ||= ++work > 120000 || Date.now() >= deadline;
+    const teams = enumerateTeams(ctx, stop);
+    if (!teams || stop()) return null;
+    const memo = new Map();
+    function search(remaining, left, tea, previous) {
+      if (stop()) return null;
+      if (completed(ctx, {remaining})) return {switches: 0, runs: 0, move: null};
+      if (!left) return null;
+      const key = `${left}|${tea}|${previous}|${remaining}`;
+      if (memo.has(key)) return memo.get(key);
+      let best = null;
+      for (const entry of teams) {
+        if (stop()) return null;
+        const team = scoreTeam(ctx, entry, remaining);
+        for (const useTea of tea > 0 && ctx.config.multiplier > 1 ? [false, true] : [false]) {
+          const multiplier = useTea ? ctx.config.multiplier : 1;
+          const played = play(ctx, team, remaining, multiplier, 1);
+          if (!played.gains.length) continue;
+          const row = rowFor(ctx, team, played, remaining, 1, useTea);
+          const formation = formationKey(row);
+          const addedSwitch = previous && previous !== formation ? 1 : 0;
+          if (best && addedSwitch > best.switches) continue;
+          const rest = search(played.next, left - 1, tea - Number(useTea), formation);
+          if (interrupted) return null;
+          if (!rest) continue;
+          const switches = addedSwitch + rest.switches;
+          const runs = 1 + rest.runs;
+          if (!best || switches < best.switches || switches === best.switches && runs < best.runs) {
+            best = {switches, runs, move: {row, played, rest}};
+          }
+        }
+      }
+      memo.set(key, best);
+      return best;
+    }
+    const optimal = search(ctx.initial, ctx.maxRuns, Math.min(ctx.maxRuns, ctx.config.teaCount), '');
+    if (interrupted) return null;
+    if (!optimal) return {candidate: null};
+    const steps = [];
+    let remaining = ctx.initial;
+    let total = 0;
+    for (let move = optimal.move; move; move = move.rest.move) {
+      steps.push(move.row);
+      remaining = move.played.next;
+      total += sum(move.played.gains.map(([, gain]) => gain));
+    }
+    return {candidate: {steps, remaining, total, runs: optimal.runs, stalled: false}};
+  }
+
+  function fewerSwitches(ctx, baseline, extraRuns, progress) {
+    const all = ctx.config.mode === 'all';
+    const ceiling = Math.min(ctx.hardRunLimit, Number.MAX_SAFE_INTEGER, baseline.runs + extraRuns);
+    const rotation = {...ctx, maxRuns: ceiling, config: {...ctx.config, mode: 'all'},
+      rotationGoals: all ? ctx.targets : ctx.initial.map((_, i) => gained(ctx, baseline.remaining, i))};
+    const baselineSwitches = countSwitches(baseline.steps);
+    const baselineComplete = completed(rotation, baseline);
+    const goalUnavailable = rotation.rotationGoals.some((target, i) => target > ctx.initial[i]);
+    const search = {extraRuns, ceiling, baselineSwitches, goalUnavailable, provenSwitches: baselineComplete && baselineSwitches === 0, alternative: null};
+    if (goalUnavailable || baselineComplete && baselineSwitches === 0) return search;
+    progress?.({reducingSwitches: true});
+    const deadline = Date.now() + 6000;
+    function accept(candidate) {
+      if (candidate.runs > ceiling || !completed(rotation, candidate)) return false;
+      const switches = countSwitches(candidate.steps);
+      const previous = search.alternative;
+      if (baselineComplete && switches >= baselineSwitches || previous && (switches > previous.switches ||
+          switches === previous.switches && candidate.runs >= previous.runs)) return false;
+      const {steps, runs, total, remaining, stalled} = candidate;
+      search.alternative = {steps, runs, total, remaining, stalled, switches};
+      return true;
+    }
+    const exact = ctx.config.exact ? exactFewestSwitches(rotation, Date.now() + 1200) : null;
+    if (exact) {
+      if (exact.candidate) accept(exact.candidate);
+      // Dynamic CE removal can change the displayed identity of equivalent outcomes.
+      const noAutomaticGear = ctx.ownGroups.length === 0 &&
+        (!ctx.slots.some((slot) => slot.support) || ctx.supportGroups.length === 0);
+      if (noAutomaticGear || search.alternative?.switches === 0) {
+        search.provenSwitches = Boolean(exact.candidate);
+        return search;
+      }
+    }
+    const saved = savedSchedule(rotation, baseline, deadline);
+    if (saved && baseline.runs < ceiling && baselineSwitches >= 2) {
+      searchBlockPlans(rotation, saved, baseline.runs, accept, Math.min(deadline, Date.now() + 3500));
+    }
+    if (search.alternative?.switches !== 0) {
+      const polish = search.alternative ? savedSchedule(rotation, search.alternative, deadline) ?? saved : saved;
+      if (polish) simplifySchedule(rotation, polish.schedule, polish.teams, accept, Math.min(deadline, Date.now() + 3100));
+    }
+    const options = [[2, 0.99], [5, 0.97], [12, 0.94], [30, 0.92], [80, 0.90], [180, 0.89]];
+    for (const [block, keep] of options) {
+      if (search.alternative?.switches === 0) break;
+      const candidate = greedy(rotation, null, {block, keep, deadline});
+      if (!candidate) break;
+      accept(candidate);
+    }
+    search.provenSwitches = search.alternative?.switches === 0;
+    return search;
+  }
+
+  function enumerateTeams(ctx, stop) {
+    const team = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
+    const roster = ctx.people.flatMap((person, i) => ctx.eligible[i] && !person.locked ? [i] : []);
+    if (roster.length > 7 || ctx.slots.length > 6) return null;
+    const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
+    const used = new Set();
+    const results = new Map();
+    function outfits(grand) {
+      if (stop()) return;
+      const {gear, base, cost} = buildLoadout(ctx, team, grand);
+      function equip(i, state) {
+        if (stop() || state.cost > ctx.config.maxCost) return;
+        if (i === gear.length) {
+          const cards = matchGear(state.choices);
+          if (!cards) return;
+          const candidate = concreteTeam(ctx, [...team], gear, state, cards);
+          const gains = team.flatMap((member, p) => member == null ? [] :
+            [`${member}:${ctx.config.frontBonus && p < 3 ? 1 : 0}:${candidate.rates[p]}:${candidate.flats[p]}`]).sort().join(';');
+          const previous = results.get(gains);
+          if (!previous || compareFill(candidate, previous) > 0) results.set(gains, candidate);
+          return;
+        }
+        for (const ce of gear[i].options) {
+          if (state.cost + (ce?.cost ?? 0) <= ctx.config.maxCost) equip(i + 1, nextGear(state, ce));
+          if (stop()) return;
+        }
+      }
+      equip(0, {cost, choices: [], rates: base.map((v) => v[0]), flats: base.map((v) => v[1])});
+    }
+    function crowns(i, grand, count) {
+      if (stop()) return;
+      if (i === team.length) { outfits(grand); return; }
+      const slot = ctx.slots[i];
+      const index = team[i];
+      const eligible = grandAllowed(ctx, i);
+      if (slot.grand) {
+        crowns(i + 1, new Set([...grand, i]), count);
+      } else {
+        crowns(i + 1, grand, count);
+        if (eligible && !slot.servant && index != null && ctx.people[index].grand && count < ctx.grandMax) {
+          crowns(i + 1, new Set([...grand, i]), count + 1);
+        }
+      }
+    }
+    function compose(i) {
+      if (stop()) return;
+      if (i === open.length) { crowns(0, new Set(), ctx.lockedGrandCount); return; }
+      const pos = open[i];
+      if (!ctx.slots[pos].lock) compose(i + 1);
+      for (const index of roster) {
+        if (used.has(index)) continue;
+        used.add(index);
+        team[pos] = index;
+        compose(i + 1);
+        team[pos] = null;
+        used.delete(index);
+        if (stop()) return;
+      }
+    }
+    compose(0);
+    return [...results.values()];
+  }
+
+  function exact(ctx, previous) {
+    const all = ctx.config.mode === 'all';
+    const bound = all ? (targetRoom(ctx, previous.remaining).some(Boolean) ? ctx.maxRuns : previous.runs) : ctx.maxRuns;
+    if (!ctx.initial.some(Boolean) || !Number.isFinite(bound) || bound > (all ? 45 : 24) ||
+        all && ctx.targets.some((n, i) => n > ctx.initial[i])) return null;
+    let work = 0;
+    const start = Date.now();
+    const stop = () => ++work > 175000 || Date.now() - start > 4500;
+    const teams = enumerateTeams(ctx, stop);
+    if (!teams || stop()) return null;
+    const memo = new Map();
+    const end = (score) => ({score, choice: null, filledServants: 0, filledCEs: 0, cost: 0});
+    function search(remaining, rounds, tea) {
+      if (stop()) return null;
+      if (all && !targetRoom(ctx, remaining).some(Boolean)) return end(0);
+      if (rounds === 0) return end(all ? Infinity : 0);
+      const key = `${rounds}:${tea}:${remaining}`;
+      if (memo.has(key)) return memo.get(key);
+      let best = end(all ? Infinity : 0);
+      for (const candidate of teams) {
+        if (stop()) return null;
+        if (!candidate.members.some((i) => i != null && remaining[i] > 0)) continue;
+        const team = scoreTeam(ctx, candidate, remaining);
+        for (const useTea of tea && ctx.config.multiplier > 1 ? [false, true] : [false]) {
+          const played = play(ctx, team, remaining, useTea ? ctx.config.multiplier : 1, 1);
+          if (!played.gains.length) continue;
+          const rest = search(played.next, rounds - 1, tea - Number(useTea));
+          if (!rest) return null;
+          const score = all ? rest.score + 1 : sum(played.gains.map((gain) => gain[1])) + rest.score;
+          const quality = {filledServants: team.filledServants + rest.filledServants,
+            filledCEs: team.filledCEs + rest.filledCEs, cost: team.cost + rest.cost};
+          if ((all ? score < best.score : score > best.score) ||
+              Number.isFinite(score) && score === best.score && compareFill(quality, best) > 0) {
+            best = {score, choice: {team, useTea, played, rest}, ...quality};
+          }
+        }
+      }
+      memo.set(key, best);
+      return best;
+    }
+    const solution = search(ctx.initial, bound, Math.min(ctx.config.teaCount, bound));
+    if (!solution || stop()) return null;
+    if (all && !Number.isFinite(solution.score)) return {noGoalWithinBudget: true};
+    let remaining = ctx.initial;
+    let total = 0;
+    const steps = [];
+    for (let path = solution.choice; path; path = path.rest.choice) {
+      steps.push(rowFor(ctx, path.team, path.played, remaining, 1, path.useTea));
+      total += sum(path.played.gains.map((gain) => gain[1]));
+      remaining = path.played.next;
+    }
+    return {steps, runs: steps.length, remaining, total, stalled: false};
+  }
+
+  function mergeRows(steps, feedAfter = new Set()) {
+    const result = [];
+    let completedRuns = 0;
+    for (const row of steps) {
+      const key = JSON.stringify([row.members, row.cards, row.grand, row.bond15, row.tea, row.fillOnly]);
+      const last = result.at(-1);
+      const split = feedAfter.has(completedRuns);
+      completedRuns += row.runs;
+      if (last?.key !== key || split) { result.push({...row, key}); continue; }
+      last.runs += row.runs;
+      const gains = new Map(last.gains);
+      for (const [id, gain] of row.gains) gains.set(id, (gains.get(id) ?? 0) + gain);
+      last.gains = [...gains];
+      last.reached = [...new Set([...last.reached, ...row.reached])];
+      last.reached15 = [...new Set([...last.reached15, ...row.reached15])];
+    }
+    return result.map(({key, ...row}) => row);
+  }
+
+  function objectiveBounds(ctx) {
+    const lockedGear = (isSupport) => ctx.slots.filter((s) => Boolean(s.support) === isSupport)
+      .flatMap((s) => [s.lock, s.rewardLock].filter(Boolean));
+    const equipped = [...ctx.ownGroups, ...ctx.freeGroups, ...lockedGear(false)];
+    const support = [...ctx.supportGroups, ...lockedGear(true)];
+    const rewardCount = ctx.quest.grand ? Math.min(ctx.grandMax, ctx.ownSlots) : 0;
+    const supportSlot = ctx.slots.find((s) => s.support);
+    const supportCount = supportSlot ? 1 + Number(Boolean(supportSlot.grand)) : 0;
+    const frontBase = Math.floor(ctx.quest.bond * (ctx.config.frontBonus ? 1240 : 1000) / 1000);
+    const maxBond15 = Math.min(ctx.ownSlots, ctx.people.filter((person, i) => ctx.eligible[i] && person.bond15Gap <= ctx.initial[i]).length);
+    const maxima = ctx.people.map((person, i) => {
+      if (!ctx.eligible[i] || ctx.initial[i] === 0 || ctx.quest.noBattle || ctx.quest.bond === 0) return 0;
+      const custom = (choices, kind) => Math.max(0, ...choices.map((choice) =>
+        sum(choice.effects.filter((e) => targetMatches(e, person.traits)).map((e) => Math.max(0, e[kind])))));
+      const event = ctx.people.map((p) => ({effects: p.effects}));
+      const upper = (kind) => (ctx.ownSlots + rewardCount) * custom(equipped, kind) +
+        supportCount * custom(support, kind) + ctx.ownSlots * custom(event, kind);
+      return Math.floor(frontBase * (1000 + Math.min(ctx.cap, upper('rate') + maxBond15 * bond15Rate)) / 1000) + upper('flat');
+    });
+    const teamMaximum = sum([...maxima].sort((a, b) => b - a).slice(0, ctx.ownSlots));
+    const {teaCount, multiplier} = ctx.config;
+    if (ctx.config.mode === 'runs') {
+      return {upperBound: Math.min(sum(ctx.initial), teamMaximum * (ctx.maxRuns + Math.min(teaCount, ctx.maxRuns) * (multiplier - 1)))};
+    }
+    if (ctx.targets.some((need, i) => need > ctx.initial[i] || (need && !maxima[i]))) return {};
+    function runsFor(need, perRun) {
+      if (!need) return 0;
+      const unboosted = Math.ceil(need / perRun);
+      return unboosted <= teaCount * multiplier ? Math.ceil(unboosted / multiplier) : unboosted - teaCount * (multiplier - 1);
+    }
+    return {lowerBound: Math.max(runsFor(sum(ctx.targets), teamMaximum), ...ctx.targets.map((need, i) => runsFor(need, maxima[i])))};
+  }
+
+  function referenceTeam(ctx, remaining) {
+    let best = selectTeam(ctx, remaining, remaining.map(() => 0), 1, true);
+    if (!ctx.config.exact) return best;
+    let nodes = 0;
+    const deadline = Date.now() + 500;
+    for (const entry of enumerateTeams(ctx, () => ++nodes > 40000 || Date.now() >= deadline) ?? []) {
+      if (Date.now() >= deadline) break;
+      const team = scoreTeam(ctx, entry, remaining);
+      if (!best || (sum(team.raw) - sum(best.raw) || compareFill(team, best)) > 0) best = team;
+    }
+    return best;
+  }
+
+  function lanternAllocation(ctx, selected, budget, strategy) {
+    const maxAdditional = ctx.people.map((p, i) => ctx.eligible[i] && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15))
+      ? 15 - p.maxRank : 0);
+    const manual = maxAdditional.map(() => 0);
+    const personalCaps = maxAdditional.map(() => null);
+    const manualGoals = maxAdditional.map(() => 0);
+    const normalRooms = [...ctx.initial];
+    for (const preference of selected) {
+      const i = ctx.personById.get(preference.id);
+      const person = ctx.people[i];
+      if (!person || !ctx.eligible[i] || person.maxRank < 10 || !valid(threshold(person, preference.maxLevel))) {
+        throw new Error(`${person?.name ?? `从者 ${preference.id}`}无法按指定羁绊上限规划，请检查上阵条件和已解锁等级。`);
+      }
+      const level = preference.maxLevel;
+      personalCaps[i] = level;
+      manual[i] = Math.max(0, level - person.maxRank);
+      if (manual[i] > maxAdditional[i]) throw new Error(`${person.name}的指定梦火超出可用范围。`);
+      normalRooms[i] = Math.max(0, threshold(person, Math.min(level, person.maxRank)) - person.points);
+      if (preference.mustFinish) manualGoals[i] = Math.max(0, threshold(person, level) - person.points);
+    }
+    for (const [i, person] of ctx.people.entries()) {
+      if (personalCaps[i] != null || !person.allowFixed15 || !maxAdditional[i]) continue;
+      personalCaps[i] = 15;
+      manual[i] = maxAdditional[i];
+    }
+    const automatic = manual.map(() => 0);
+    let unused = budget;
+    while (unused > 0) {
+      let chosen = -1;
+      let lowest = Infinity;
+      for (const [i, person] of ctx.people.entries()) {
+        if (personalCaps[i] != null) continue;
+        const assigned = manual[i] + automatic[i];
+        if (assigned >= maxAdditional[i]) continue;
+        const limit = threshold(person, person.maxRank + assigned);
+        const distance = Math.max(0, limit - person.points);
+        const neededForGoal = ctx.config.mode === 'all' && limit - person.points < ctx.targets[i];
+        const nextCap = threshold(person, person.maxRank + assigned + 1);
+        const demand = ctx.config.mustFinishAuto ? nextCap - person.points : distance + (nextCap - limit) * 0.03;
+        const priority = demand / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
+          / (person.maxRank + assigned === 14 ? strategy.bond15 : 1);
+        if (priority < lowest) { chosen = i; lowest = priority; }
+      }
+      if (chosen < 0) break;
+      automatic[chosen]++;
+      unused--;
+    }
+    const quotas = manual.map((count, i) => count + automatic[i]);
+    const initial = ctx.people.map((person, i) => quotas[i] ? Math.max(normalRooms[i], threshold(person, person.maxRank + quotas[i]) - person.points) : normalRooms[i]);
+    const required = ctx.people.map((person, i) => {
+      const autoGoal = ctx.config.mustFinishAuto && automatic[i] ? threshold(person, person.maxRank + quotas[i]) - person.points : 0;
+      return Math.max(autoGoal, manualGoals[i]);
+    });
+    return {...ctx, initial, manual, automatic, quotas, required, unused, normalRooms};
+  }
+
+  function runLanternPlan(ctx, progress, deadline, block = 0) {
+    const all = ctx.config.mode === 'all';
+    const remaining = [...ctx.initial];
+    const ranks = ctx.people.map((p) => p.maxRank);
+    const goals = ctx.rotationGoals ?? ctx.targets.map((goal, i) => Math.max(all ? goal : 0, ctx.required[i]));
+    const steps = [];
+    const feeds = [];
+    let tea = ctx.config.teaCount, runs = 0, total = 0, stalled = false;
+    let previous = null;
+    while (runs < ctx.maxRuns) {
+      if (Date.now() >= deadline) { stalled = true; break; }
+      const needs = goals.map((goal, i) => Math.max(0, goal - gained(ctx, remaining, i)));
+      if ((all || ctx.rotationGoals) && !needs.some(Boolean)) break;
+      const capAt = (i, rank) => {
+        const p = ctx.people[i];
+        return Math.max(ctx.normalRooms[i], ctx.quotas[i] ? threshold(p, rank) - p.points : 0);
+      };
+      const room = (i, rank) => Math.min(remaining[i], Math.max(0, capAt(i, rank) - gained(ctx, remaining, i)));
+      const canFeed = ctx.people.map((p, i) => ranks[i] < p.maxRank + ctx.quotas[i] &&
+        gained(ctx, remaining, i) >= threshold(p, ranks[i]) - p.points &&
+        (!(all || ctx.rotationGoals) || needs[i] > 0 || all && !ctx.rotationGoals && p.allowFixed15));
+      const available = ranks.map((rank, i) => room(i, rank + Number(canFeed[i])));
+      if (!available.some(Boolean)) break;
+      // Mandatory caps get first claim on slots, while other slots can still earn bond.
+      const mustProgress = available.map((n, i) => Math.min(n, Math.max(0, ctx.required[i] - gained(ctx, remaining, i))));
+      const scoreRoom = all || ctx.rotationGoals ? available.map((n, i) => Math.min(n, needs[i]))
+        : mustProgress.some(Boolean) ? mustProgress : available;
+      let useTea = tea > 0 && ctx.config.multiplier > 1;
+      let multiplier = useTea ? ctx.config.multiplier : 1;
+      let selected = selectTeam(ctx, remaining, scoreRoom, multiplier * (block || 1));
+      if (block && previous && selected) {
+        const current = scoreTeam(ctx, previous, remaining);
+        const multi = multiplier * block;
+        const score = credits(current.members, current.raw, remaining, multi, scoreRoom);
+        if (score > 0 && score >= 0.93 * credits(selected.members, selected.raw, remaining, multi, scoreRoom)) selected = current;
+      }
+      if (!selected || credits(selected.members, selected.raw, remaining, multiplier, scoreRoom) <= 0) { stalled = true; break; }
+      if (useTea && credits(selected.members, selected.raw, remaining, multiplier, available) === credits(selected.members, selected.raw, remaining, 1, available)) {
+        useTea = false;
+        multiplier = 1;
+      }
+      for (const [position, i] of selected.members.entries()) {
+        if (i == null || !canFeed[i] || !selected.raw[position]) continue;
+        const p = ctx.people[i];
+        const manual = ranks[i] < p.maxRank + ctx.manual[i];
+        if (!(all || ctx.rotationGoals) && mustProgress.some(Boolean) && !mustProgress[i]) continue;
+        feeds.push({afterRun: runs, id: p.id, level: ++ranks[i], source: manual ? 'manual' : 'auto'});
+      }
+      const active = ranks.map((rank, i) => room(i, rank));
+      const slices = selected.members.flatMap((i, j) => i != null && selected.raw[j] && active[i] ? [{i, raw: selected.raw[j]}] : []);
+      if (!slices.length) { stalled = true; break; }
+      let repeats = Math.min(ctx.maxRuns - runs, useTea ? tea : Infinity, block || Infinity);
+      for (const {i, raw} of slices) {
+        const perRun = raw * multiplier;
+        const nextThreshold = Math.min(active[i], needs[i] || active[i]);
+        repeats = Math.min(repeats, Math.max(1, Math.ceil(nextThreshold / perRun)));
+        const until15 = ctx.people[i].bond15Gap - gained(ctx, remaining, i);
+        if (until15 > 0 && until15 <= active[i]) repeats = Math.min(repeats, Math.ceil(until15 / perRun));
+      }
+      const before = [...remaining];
+      const gains = [];
+      for (const {i, raw} of slices) {
+        const value = Math.min(raw * multiplier * repeats, active[i]);
+        remaining[i] -= value;
+        gains.push([ctx.people[i].id, value]);
+        total += value;
+      }
+      steps.push(rowFor(ctx, selected, {next: remaining, gains}, before, repeats, useTea));
+      runs += repeats;
+      if (useTea) tea -= repeats;
+      previous = selected;
+      if (steps.length % 8 === 0) progress?.({runs, total, segments: steps.length});
+    }
+    const unmet = ctx.required.flatMap((goal, i) => {
+      const gap = Math.max(0, goal - gained(ctx, remaining, i));
+      return gap ? [{id: ctx.people[i].id, gap}] : [];
+    });
+    const autoSpent = feeds.filter((feed) => feed.source === 'auto').length;
+    return {steps, runs, total, remaining, stalled, feeds, ranks, lanternPlan: {manualSpent: feeds.length - autoSpent,
+      manualBudget: sum(ctx.manual), autoSpent, autoBudget: sum(ctx.automatic) + ctx.unused, unmet,
+      complete: !unmet.length && (!ctx.config.mustFinishAuto || autoSpent === sum(ctx.automatic) + ctx.unused)}};
+  }
+
+  function chooseLanternPlan(ctx, selected, budget, progress) {
+    const strategies = budget > 0 ? [{locked: 0, bond15: 1}, {locked: 0.8, bond15: 1.4}, {locked: 0.2, bond15: 3}]
+      : [{locked: 0, bond15: 1}];
+    let best = null;
+    const seen = new Set();
+    const deadline = Date.now() + 12000;
+    function compare(a, b) {
+      if (a.lanternPlan.complete !== b.lanternPlan.complete) return Number(a.lanternPlan.complete) - Number(b.lanternPlan.complete);
+      const missing = (choice) => sum(choice.lanternPlan.unmet.map(({gap}) => gap));
+      if (!a.lanternPlan.complete) {
+        const missingUses = (choice) => ctx.config.mustFinishAuto ? choice.lanternPlan.autoBudget - choice.lanternPlan.autoSpent : 0;
+        const compulsory = missingUses(b) - missingUses(a) || missing(b) - missing(a);
+        if (compulsory) return compulsory;
+      }
+      if (ctx.config.mode === 'all') {
+        const rest = (choice) => sum(ctx.targets.map((goal, i) => Math.max(0, goal - gained(choice.ctx, choice.remaining, i))));
+        const gap = rest(b) - rest(a);
+        if (gap || !rest(a)) return gap || b.runs - a.runs;
+      }
+      return a.total - b.total || b.runs - a.runs;
+    }
+    for (const strategy of strategies) {
+      if (best && Date.now() >= deadline) break;
+      const allocation = lanternAllocation(ctx, selected, budget, strategy);
+      const key = allocation.automatic.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const candidate = {...runLanternPlan(allocation, progress, best ? deadline : Infinity), ctx: allocation};
+      if (!best || compare(candidate, best) > 0) best = candidate;
+    }
+    const {ctx: allocated, ...result} = best;
+    return {allocated, result};
+  }
+
+  function lanternSwitchSearch(ctx, baseline, extra, progress) {
+    const ceiling = Math.min(ctx.hardRunLimit, Number.MAX_SAFE_INTEGER, baseline.runs + extra);
+    const baselineSwitches = countSwitches(baseline.steps);
+    const rotationGoals = ctx.targets.map((goal, i) => Math.max(ctx.config.mode === 'all' ? goal : 0,
+      gained(ctx, baseline.remaining, i), ctx.required[i]));
+    const rotation = {...ctx, maxRuns: ceiling, rotationGoals};
+    const goalUnavailable = rotationGoals.some((goal, i) => goal > ctx.initial[i]);
+    const alreadyComplete = completed(rotation, baseline) && baseline.lanternPlan.complete;
+    const search = {extraRuns: extra, ceiling, baselineSwitches, goalUnavailable, alternative: null,
+      provenSwitches: alreadyComplete && baselineSwitches === 0};
+    if (goalUnavailable || search.provenSwitches) return search;
+    progress?.({reducingSwitches: true});
+    const deadline = Date.now() + 5000;
+    for (const block of [5, 16, 40, 100]) {
+      if (Date.now() >= deadline) break;
+      const candidate = runLanternPlan(rotation, null, deadline, block);
+      if (!candidate.lanternPlan.complete || !completed(rotation, candidate)) continue;
+      const switches = countSwitches(candidate.steps);
+      const previous = search.alternative;
+      if ((alreadyComplete && switches >= baselineSwitches) || previous &&
+          (switches > previous.switches || switches === previous.switches && candidate.runs >= previous.runs)) continue;
+      search.alternative = {...candidate, switches};
+      if (!switches) { search.provenSwitches = true; break; }
+    }
+    return search;
+  }
+
+  function plan(catalog, account, config, progress) {
+    if (config.switchExtraRuns != null && !valid(config.switchExtraRuns)) {
+      throw new Error('允许增加的局数须为非负整数。');
+    }
+    const autoLanterns = config.autoLanterns ?? 0;
+    const manualLanterns = config.manualLanterns ?? [];
+    if (!valid(autoLanterns) || !Array.isArray(manualLanterns) || manualLanterns.some((entry) =>
+      !entry || !valid(entry.id) || !valid(entry.maxLevel) || entry.maxLevel < 11 || entry.maxLevel > 15) ||
+      new Set(manualLanterns.map(({id}) => id)).size !== manualLanterns.length) {
+      throw new Error('自动梦火数量须为非负整数，指定从者的最高羁绊等级须为 Lv.11–15，且从者不可重复。');
+    }
+    let ctx = prepare(catalog, account, config);
+    const lanternMode = autoLanterns > 0 || manualLanterns.length > 0 || ctx.people.some((p) =>
+      p.allowFixed15 && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15)));
+    let checked = null;
+    let result;
+    if (lanternMode) {
+      const lantern = chooseLanternPlan(ctx, manualLanterns, autoLanterns, progress);
+      ctx = lantern.allocated;
+      result = lantern.result;
+    } else {
+      const first = greedy(ctx, progress);
+      progress?.({runs: first.runs, total: first.total, segments: first.steps.length, verifying: true});
+      checked = config.exact ? exact(ctx, first) : null;
+      result = checked && !checked.noGoalWithinBudget ? checked : first;
+    }
+    if (ctx.quest.bond > 0 && !ctx.quest.noBattle && !result.steps.length) {
+      const emptyGains = {next: result.remaining, gains: []};
+      const fill = referenceTeam(ctx, result.remaining);
+      if (fill && (fill.filledServants || fill.filledCEs)) {
+        result.steps.push({...rowFor(ctx, fill, emptyGains, result.remaining, 0, false), fillOnly: true});
+      }
+    }
+    const bounds = lanternMode ? {} : objectiveBounds(ctx);
+    function finish(chosen, exactResult, limit = ctx.maxRuns) {
+      const shortfalls = ctx.people.flatMap((p, i) => {
+        const gap = Math.max(0, ctx.targets[i] - ctx.initial[i] + chosen.remaining[i]);
+        return gap ? [{id: p.id, gap, lockedCap: (chosen.ranks?.[i] ?? p.maxRank) < config.level}] : [];
+      });
+      const reachedBound = config.mode === 'all' ? !shortfalls.length && chosen.runs === bounds.lowerBound : chosen.total === bounds.upperBound;
+      return {...chosen, steps: mergeRows(chosen.steps, new Set(chosen.feeds?.map((feed) => feed.afterRun))), switches: countSwitches(chosen.steps),
+        ap: chosen.runs * ctx.quest.ap, limit: Number.isFinite(limit) ? limit : null,
+        eligible: ctx.eligible.filter(Boolean).length, shortfalls, lanterns: ctx.people.filter((p) => p.lantern).length,
+        proven: Boolean((exactResult && !exactResult.noGoalWithinBudget || reachedBound) && !ctx.unsupported.length && !ctx.missingThresholds.length),
+        noGoalWithinBudget: Boolean(exactResult?.noGoalWithinBudget && !ctx.unsupported.length && !ctx.missingThresholds.length),
+        unsupported: ctx.unsupported, missingThresholds: ctx.missingThresholds, bounds};
+    }
+    const output = finish(result, checked);
+    if (config.switchExtraRuns != null) {
+      const search = lanternMode ? lanternSwitchSearch(ctx, result, config.switchExtraRuns, progress)
+        : fewerSwitches(ctx, result, config.switchExtraRuns, progress);
+      output.switchSearch = {...search, alternative: search.alternative ? finish(search.alternative, null, search.ceiling) : null};
+    }
+    return output;
+  }
+
+  return {readCapture, plan, groupCEs, canDeploy, isSelectableCE, ceEffectsForQuest, otherCEs};
+}
+
+if (typeof module !== 'undefined') module.exports = createBondEngine;

@@ -1,0 +1,1027 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+'use strict';
+
+const engine = createBondEngine();
+const catalog = {...globalThis.BOND_CATALOG, ces: globalThis.BOND_CATALOG.ces.filter(engine.isSelectableCE)};
+const $ = (id) => document.getElementById(id);
+const nf = new Intl.NumberFormat('zh-CN');
+const fmt = (number) => nf.format(number);
+const numberIn = (id) => $(id).value === '' ? null : Number($(id).value);
+const recommendedLevel = (level, noBattle = false) => level && level !== '0' ? `推荐 Lv.${level}` : noBattle ? '无推荐等级' : '推荐等级未标注';
+const personInfo = new Map(catalog.servants.map((person) => [person.id, person]));
+const ceInfo = new Map(catalog.ces.map((ce) => [ce.id, ce]));
+const otherCEByKey = new Map(engine.otherCEs.map((ce) => [`${ce.id}:0`, ce]));
+const questKey = (quest) => `${quest.id}/${quest.phase}`;
+const presets = new Map(catalog.quests.map((quest) => [questKey(quest), quest]));
+const blankSlot = () => ({servant: null, ce: '', grand: false, rewardCe: '', support: false});
+const locked = Array.from({length: 6}, blankSlot);
+const manualPeople = new Map();
+const excludedServants = new Set();
+const supplementedCEs = new Set();
+const fixed15Ids = new Set();
+const manualLanterns = new Map();
+const legacyCacheKey = 'fgo-bond-planner.settings.v1';
+const cacheKey = 'fgo-bond-planner.settings.v2';
+const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern',
+  'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
+  'filter-query', 'auto-lanterns', 'auto-lanterns-finish'];
+const libraryFields = ['library-search', 'library-type', 'library-war'];
+const phaseDefaults = new Set(['quest-ap', 'quest-bond', 'support', 'grand-mode', 'grand-max']);
+const questProfiles = new Map();
+let cacheReady = false;
+let account = null;
+let accountDemo = false;
+let result = null;
+let showingFewer = false;
+let resultConfig = null;
+let worker = null;
+
+function element(tag, text = '', className = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function classImage(classId, className = '') {
+  const info = globalThis.BOND_QUEST_CLASSES.icons[classId];
+  if (!info) return null;
+  const icon = element('img', '', className);
+  icon.src = `class-icons/${info.file}`;
+  icon.alt = info.label;
+  icon.title = info.label;
+  icon.loading = 'lazy';
+  return icon;
+}
+
+function option(value, title) {
+  const node = element('option', title);
+  node.value = value;
+  return node;
+}
+
+function fillChoices(node, options, value) {
+  node.replaceChildren(...options);
+  if (Array.from(node.options).some((entry) => entry.value === String(value))) node.value = value;
+}
+
+function setError(message) {
+  $('error').hidden = !message;
+  $('error').textContent = message;
+}
+
+function readPlannerCache() {
+  try {
+    const current = localStorage.getItem(cacheKey);
+    if (current !== null) return JSON.parse(current) ?? {};
+    const legacy = JSON.parse(localStorage.getItem(legacyCacheKey));
+    if (!legacy) return {};
+    const {route, quest, fields, account, accountDemo, manualPeople, locked, fixed15Ids, excludedServants, supplementedCEs} = legacy;
+    const library = Object.fromEntries(libraryFields.map((id) => [id, fields?.[id]]));
+    const profiles = quest === 'custom' || /^\d+\/\d+$/.test(quest)
+      ? {[quest]: {fields, locked, fixed15Ids, excludedServants, supplementedCEs}} : {};
+    return {route, quest, library, account, accountDemo, manualPeople, profiles};
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) $('cache-warning').hidden = false;
+    return {};
+  }
+}
+
+function readFields(ids) {
+  return Object.fromEntries(ids.map((id) => {
+    const node = $(id);
+    return [id, node.type === 'checkbox' ? node.checked : node.value];
+  }));
+}
+
+function restoreFields(ids, fields) {
+  for (const id of ids) {
+    const node = $(id);
+    const value = fields?.[id];
+    if (node.type === 'checkbox' && typeof value === 'boolean' && (id !== 'grand-mode' || !$('grand-mode-row').hidden)) {
+      node.checked = value;
+    } else if (typeof value === 'string' && !node.readOnly && id !== 'support' &&
+        (!node.options || Array.from(node.options).some((option) => option.value === value))) {
+      node.value = value;
+    }
+  }
+}
+
+function savePlannerCache(saveQuest = true) {
+  if (!cacheReady) return;
+  try {
+    const quest = $('quest').value;
+    if (saveQuest) {
+      questProfiles.set(quest, {fields: readFields(questFields), locked: locked.map((slot) => ({...slot})),
+        fixed15Ids: [...fixed15Ids], excludedServants: [...excludedServants], supplementedCEs: [...supplementedCEs],
+        manualLanterns: [...manualLanterns.values()]});
+    }
+    localStorage.setItem(cacheKey, JSON.stringify({route: location.hash, quest, library: readFields(libraryFields),
+      account, accountDemo, manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
+    $('cache-warning').hidden = true;
+    $('active-cache-badge').hidden = !questProfiles.has(quest);
+  } catch {
+    $('cache-warning').hidden = false;
+  }
+}
+
+const list = (value) => Array.isArray(value) ? value : [];
+
+function restorePlannerCache(saved) {
+  for (const [key, profile] of Object.entries(saved.profiles ?? {})) {
+    if ((key === 'custom' || /^\d+\/\d+$/.test(key)) && profile && typeof profile === 'object') questProfiles.set(key, profile);
+  }
+  for (const person of list(saved.manualPeople)) if (personInfo.has(person?.id)) manualPeople.set(person.id, person);
+  if (Array.isArray(saved.account?.servants) && Array.isArray(saved.account?.inventory)) {
+    acceptAccount({servants: saved.account.servants.filter(({id}) => personInfo.has(id)),
+      inventory: saved.account.inventory.filter(({id}) => ceInfo.has(id)),
+      ownedCEIds: saved.account.ownedCEIds?.filter((id) => ceInfo.has(id)), ignored: saved.account.ignored ?? {}},
+    Boolean(saved.accountDemo));
+  }
+  restoreFields(libraryFields, saved.library);
+}
+
+function openQuestProfile(key) {
+  const saved = questProfiles.get(key) ?? {};
+  const realCEExists = (key) => typeof key === 'string' && /^[0-9]+:[01]$/.test(key) && ceInfo.has(Number(key.split(':')[0]));
+  const ceExists = (key) => otherCEByKey.has(key) || realCEExists(key);
+  locked.forEach((slot) => Object.assign(slot, blankSlot()));
+  fixed15Ids.clear();
+  manualLanterns.clear();
+  supplementedCEs.clear();
+  excludedServants.clear();
+  $('quest').value = key;
+  restoreFields(questFields.filter((id) => !phaseDefaults.has(id)), initialQuestFields);
+  updateQuest();
+  restoreFields(questFields, saved.fields);
+  for (const id of list(saved.fixed15Ids)) if (personInfo.has(id)) fixed15Ids.add(id);
+  for (const entry of list(saved.manualLanterns)) {
+    if (!personInfo.has(entry?.id)) continue;
+    const person = account?.servants.find(({id}) => id === entry.id) ?? manualPeople.get(entry.id);
+    const maxLevel = entry.maxLevel ?? Math.min(15, Math.max(11, (person?.maxRank ?? 10) + (entry.count ?? 1)));
+    manualLanterns.set(entry.id, {id: entry.id, maxLevel, mustFinish: Boolean(entry.mustFinish)});
+    if (maxLevel < 15) fixed15Ids.delete(entry.id);
+  }
+  for (const key of list(saved.supplementedCEs)) if (realCEExists(key)) supplementedCEs.add(key);
+  for (const id of importedCardIds()) supplementedCEs.delete(`${id}:1`);
+  for (const id of list(saved.excludedServants)) if (personInfo.has(id)) excludedServants.add(id);
+  for (const [index, item] of list(saved.locked).slice(0, locked.length).entries()) {
+    if (!item) continue;
+    Object.assign(locked[index], {servant: personInfo.has(item.servant) ? item.servant : null,
+      support: Boolean(item.support), ce: ceExists(item.ce) ? item.ce : '',
+      grand: Boolean(item.grand), rewardCe: ceExists(item.rewardCe) ? item.rewardCe : ''});
+  }
+  $('grand-max').disabled = !$('grand-mode').checked;
+  refreshSupport(saved.fields?.support ?? availableSupport(presets.get($('quest').value)));
+  syncMode();
+  updateExclusionCount();
+  renderExclusions();
+  renderCEPool();
+  renderLanternSettings();
+  updateRunButton();
+  $('active-cache-badge').hidden = !questProfiles.has(key);
+}
+
+function clearResult() {
+  result = null;
+  showingFewer = false;
+  resultConfig = null;
+  $('result').hidden = true;
+  $('results-tab').disabled = true;
+  showPlannerTab(false);
+  setError('');
+  if (!worker) $('working').textContent = '';
+}
+
+function canPlan() {
+  return Boolean(account || currentOwnSlots().some((slot) => manualPeople.has(slot.servant)));
+}
+
+function currentOwnSlots() {
+  return locked.slice(0, Number($('size').value)).filter((_, index) => index + 1 !== Number($('support').value));
+}
+
+function updateRunButton() {
+  $('run').disabled = Boolean(worker) || !canPlan();
+}
+
+function availableSupport(quest) {
+  if (quest?.supportPosition < 0) return 0;
+  return Math.min($('size').value, quest?.supportPosition || 3);
+}
+
+function updateQuest() {
+  const preset = presets.get($('quest').value);
+  $('quest-ap').value = preset ? preset.ap ?? '' : 40;
+  $('quest-bond').value = preset ? preset.bond ?? '' : 1000;
+  const lockedValues = Boolean(preset && !preset.summaryOnly);
+  $('quest-ap').readOnly = lockedValues;
+  $('quest-bond').readOnly = lockedValues;
+  $('grand-max').value = preset?.grandMax ?? 0;
+  $('grand-mode').checked = Boolean(preset?.grand);
+  $('grand-mode-row').hidden = Boolean(preset && !preset.summaryOnly);
+  $('grand-max').disabled = !$('grand-mode').checked;
+  const parts = [];
+  if (preset?.summaryOnly) parts.push('该条目只有基础资料，关卡限制和活动加成需另行核对。');
+  if (preset && preset.bond == null) parts.push('缺少本阶段的基础羁绊，请手动填写。');
+  if (preset?.singleRun) parts.push('本阶段按最多 1 局规划。');
+  if (preset?.noBattle) parts.push('本阶段没有战斗羁绊。');
+  if (preset?.bp) parts.push(`本阶段每局另消耗 ${preset.bp} BP。`);
+  if (preset?.extraCost) parts.push('此关卡另有入场道具，AP 预算只计算 AP。');
+  if (preset?.grand) parts.push(preset.summaryOnly ? '已按冠位战启用冠位编成，请核对本阶段的实战限制。' : '已加载冠位编成位置。');
+  if (preset?.classLabel) parts.push(`仅可编入 ${preset.classLabel}。`);
+  $('quest-note').textContent = parts.join(' ');
+  $('active-quest').replaceChildren(element('h2', preset?.name ?? '自定义关卡'),
+    element('p', preset ? `关卡 ${preset.id} · 进度 ${preset.phase} · ${recommendedLevel(preset.level, preset.noBattle)}` : '填写每局消耗和基础羁绊。', 'note'));
+  const badge = element('span', '有缓存', 'quest-cache-badge');
+  badge.id = 'active-cache-badge';
+  badge.hidden = !questProfiles.has($('quest').value);
+  $('active-quest').firstElementChild.append(badge);
+  refreshSupport(availableSupport(preset));
+  updateRunButton();
+  clearResult();
+}
+
+function refreshSupport(value = $('support').value) {
+  const size = Number($('size').value);
+  const quest = presets.get($('quest').value);
+  const positions = Array.from({length: size}, (_, i) => i + 1);
+  if (quest?.fixedSupport && quest.supportPosition > 0 && quest.supportPosition <= size) {
+    fillChoices($('support'), [option(quest.supportPosition, `第 ${quest.supportPosition} 位`)], quest.supportPosition);
+  } else {
+    fillChoices($('support'), [option(0, '无'), ...(quest?.supportPosition < 0 ? [] : positions.map((pos) => option(pos, `第 ${pos} 位`)))], value);
+  }
+  renderSlots();
+}
+
+function variantText(level) { return level ? ' · 满破' : ''; }
+
+function ceQuest() { return presets.get($('quest').value) ?? {}; }
+
+function supportCards() {
+  const quest = ceQuest();
+  return catalog.ces.filter((ce) => $('region').value !== 'CN' || ce.cn).flatMap((ce) =>
+    ce.variants.flatMap((_, level) => engine.ceEffectsForQuest(ce, level, quest, true).length ? [{ce, level}] : []));
+}
+
+function importedCardKeys() {
+  return new Set((account?.inventory ?? []).flatMap(({id, levels}) => levels.map((level) => `${id}:${level}`)));
+}
+
+function importedCardIds() {
+  return new Set(account?.ownedCEIds ?? (account?.inventory ?? []).map(({id}) => id));
+}
+
+function ownCards() {
+  const quest = ceQuest();
+  return [...new Set([...importedCardKeys(), ...supplementedCEs])].map((key) => {
+    const [id, level] = key.split(':').map(Number);
+    return {ce: ceInfo.get(id), level};
+  }).filter(({ce, level}) => ce && engine.ceEffectsForQuest(ce, level, quest).length);
+}
+
+function anyOwnCards() {
+  const quest = ceQuest();
+  return catalog.ces.flatMap((ce) => ce.variants.flatMap((_, level) =>
+    engine.ceEffectsForQuest(ce, level, quest).length ? [{ce, level}] : []));
+}
+
+function cardName(key) {
+  if (!key) return '';
+  const other = otherCEByKey.get(key);
+  if (other) return other.name;
+  const [id, level] = key.split(':').map(Number);
+  return `${ceInfo.get(id).name}${variantText(level)}`;
+}
+
+function crownAllowed(index) {
+  const position = presets.get($('quest').value)?.grandPositions;
+  return $('grand-mode').checked && (!position?.length || position.includes(index + 1));
+}
+
+function updateSlot() {
+  cancelWork();
+  renderSlots();
+  renderLanternSettings();
+  updateRunButton();
+  clearResult();
+  savePlannerCache();
+}
+
+function chooseCard(title, automaticText, selected, initialCatalog, sources, onChoice) {
+  const dialog = $('card-picker');
+  const content = $('picker-content');
+  $('picker-title').textContent = title;
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = '名称、编号或 ID';
+  search.setAttribute('aria-label', '搜索候选');
+  const list = element('div', '', 'picker-list');
+  const filters = element('div', '', 'picker-filters');
+  const source = sources.length > 1 ? element('select') : null;
+  if (source) {
+    source.setAttribute('aria-label', '候选范围');
+    fillChoices(source, sources.map(({name}, i) => option(i, name)), initialCatalog);
+    filters.append(source);
+  }
+  filters.append(search);
+  function renderChoices() {
+    const query = search.value.trim().toLowerCase();
+    const entries = sources[Number(source?.value ?? 0)].cards.filter((card) =>
+      `${card.name} ${card.id} ${card.search ?? ''}`.toLowerCase().includes(query));
+    const auto = element('button', automaticText, 'picker-option');
+    auto.onclick = () => { dialog.close(); onChoice(null); };
+    const rows = entries.slice(0, 80).map((card) => {
+      const button = element('button', '', 'picker-option');
+      button.setAttribute('aria-pressed', String(card.key === selected));
+      if (card.portrait) {
+        const preview = element('span', '', 'picker-portrait');
+        const portrait = element('img');
+        portrait.alt = '';
+        portrait.loading = 'lazy';
+        portrait.decoding = 'async';
+        portrait.src = card.portrait;
+        portrait.addEventListener('error', () => portrait.remove(), {once: true});
+        preview.append(portrait);
+        button.append(preview);
+      }
+      const text = element('span');
+      text.append(element('strong', card.name), element('small', card.detail));
+      button.append(text);
+      button.onclick = () => onChoice(card);
+      return button;
+    });
+    list.replaceChildren(...(automaticText ? [auto] : []), ...rows);
+    if (!entries.length) list.append(element('p', '没有符合条件的项目。', 'note'));
+    if (entries.length > rows.length) list.append(element('p', `显示 ${rows.length} / ${entries.length}，可继续输入名称缩小范围。`, 'note'));
+  }
+  content.replaceChildren(filters, list);
+  renderChoices();
+  search.addEventListener('input', renderChoices);
+  source?.addEventListener('change', renderChoices);
+  dialog.showModal();
+  $('picker-close').focus();
+}
+
+function editManualPerson(person, onSave) {
+  const previous = manualPeople.get(person.id);
+  const picker = $('card-picker');
+  const content = $('picker-content');
+  $('picker-title').textContent = person.name;
+  const form = element('form', '', 'manual-form');
+  const pointsLabel = element('label', '累计羁绊点数');
+  const points = element('input');
+  points.type = 'number';
+  points.min = '0';
+  points.required = true;
+  points.value = previous?.points ?? 0;
+  pointsLabel.append(points);
+  const levelLabel = element('label', '当前已解锁上限');
+  const level = element('select');
+  const minimum = person.id === 800100 ? 5 : 10;
+  fillChoices(level, person.growth.slice(minimum - 1).map((_, i) => option(i + minimum, `Lv.${i + minimum}`)), previous?.maxRank ?? minimum);
+  levelLabel.append(level);
+  const error = element('p', '', 'error');
+  error.hidden = true;
+  const confirm = element('button', '锁定从者', 'primary');
+  confirm.type = 'submit';
+  form.append(element('p', '手动录入的从者仅用于锁定位置。填写游戏中的累计点数。', 'note'), pointsLabel, levelLabel, error, confirm);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const amount = Number(points.value);
+    const cap = Number(level.value);
+    if (!Number.isSafeInteger(amount) || amount < 0 || amount > person.growth[cap - 1]) {
+      error.textContent = '累计点数应介于 0 和该已解锁等级的点数上限之间。';
+      error.hidden = false;
+      return;
+    }
+    manualPeople.set(person.id, {id: person.id, points: amount, rank: person.growth.filter((threshold) => threshold <= amount).length,
+      maxRank: cap, ascension: 4, grand: false});
+    picker.close();
+    onSave(person.id);
+  };
+  content.replaceChildren(form);
+}
+
+function pickServant(slot, index) {
+  const captured = new Map((account?.servants ?? []).map((person) => [person.id, person]));
+  const quest = presets.get($('quest').value) ?? {};
+  const createEntry = (person, data) => ({id: person.id, key: person.id, name: person.name, search: `No.${person.no}`,
+    detail: data ? `Lv.${data.rank}/${data.maxRank} · ${fmt(data.points)} 点` : `No.${person.no} · 手动输入点数`,
+    portrait: `portraits/svt-${person.id}.png`, person});
+  const imported = [...captured.values()].filter((person) => engine.canDeploy(quest, personInfo.get(person.id), person.ascension))
+    .map((person) => createEntry(personInfo.get(person.id), person));
+  const all = catalog.servants.filter((person) => person.growth.length >= (person.id === 800100 ? 5 : 10))
+    .filter((person) => engine.canDeploy(quest, person, captured.get(person.id)?.ascension ?? manualPeople.get(person.id)?.ascension ?? 4))
+    .map((person) => createEntry(person, captured.get(person.id) ?? manualPeople.get(person.id)));
+  const save = (id) => {
+    if (slot.servant !== id) { slot.grand = false; slot.rewardCe = ''; }
+    slot.servant = id;
+    updateSlot();
+  };
+  chooseCard(`第 ${index + 1} 位 · 从者`, '取消锁定，自动选择', slot.servant, account ? 0 : 1, [
+    {name: '抓包持有从者', cards: imported}, {name: '全图鉴 / 手动录入', cards: all},
+  ], (card) => {
+    if (!card) { save(null); return; }
+    if (captured.has(card.id)) { $('card-picker').close(); save(card.id); }
+    else editManualPerson(card.person, save);
+  });
+}
+
+function pickCE(slot, index, isSupport, reward) {
+  const field = reward ? 'rewardCe' : 'ce';
+  const placeholders = [...otherCEByKey].map(([key, ce]) => ({id: ce.id, key, name: ce.name,
+    detail: `占用礼装位 · COST ${isSupport || reward ? 0 : ce.cost} · 无羁绊加成`}));
+  const options = (cards) => [...placeholders, ...cards.map(({ce, level}) => ({id: ce.id, key: `${ce.id}:${level}`,
+    name: ce.name + variantText(level), detail: ceDescription(ce, level, isSupport), portrait: `portraits/ce-${ce.id}.png`}))];
+  const sources = isSupport ? [{name: '助战礼装', cards: options(supportCards())}] : [
+    {name: '自有候选礼装', cards: options(ownCards())}, {name: '图鉴 / 仅锁定此位置', cards: options(anyOwnCards())},
+  ];
+  chooseCard(`第 ${index + 1} 位 · ${reward ? '冠位' : '普通'}礼装`, '取消锁定，自动选择', slot[field],
+    isSupport || account ? 0 : 1, sources, (card) => {
+      if ($('card-picker').open) $('card-picker').close();
+      slot[field] = card?.key ?? '';
+      updateSlot();
+    });
+}
+
+function renderCEPool() {
+  const captured = importedCardKeys();
+  $('ce-pool-count').textContent = `抓包持有 ${captured.size} 项 · 手动附加 ${supplementedCEs.size} 项。附加礼装可由求解器自动选用。`;
+  $('supplemented-ces').replaceChildren(...[...supplementedCEs].map((key) => {
+    const row = element('div', '', 'section-top filter-row');
+    const remove = element('button', '移除');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `移除附加礼装 ${cardName(key)}`);
+    remove.onclick = () => { supplementedCEs.delete(key); renderCEPool(); updateSlot(); };
+    row.append(element('span', cardName(key)), remove);
+    return row;
+  }));
+}
+
+function addCE() {
+  const captured = importedCardIds();
+  const quest = ceQuest();
+  const cards = catalog.ces.filter((ce) => engine.ceEffectsForQuest(ce, 1, quest).length &&
+    !captured.has(ce.id) && !supplementedCEs.has(`${ce.id}:1`)).map((ce) => ({
+      id: ce.id, key: `${ce.id}:1`, name: `${ce.name} · 满破`, jpOnly: !ce.cn,
+      detail: `${ceDescription(ce, 1)}${ce.cn ? '' : ' · 日服资料'}`, portrait: `portraits/ce-${ce.id}.png`,
+    }));
+  chooseCard('附加自有礼装', null, null, 0, [
+    {name: '全部未持有 · 满破', cards},
+    {name: '国服未收录的日服礼装', cards: cards.filter((card) => card.jpOnly)},
+  ], (card) => {
+    $('card-picker').close();
+    supplementedCEs.add(card.key);
+    renderCEPool();
+    updateSlot();
+  });
+}
+
+function lanternRecipients() {
+  const pinned = new Set(currentOwnSlots().map((slot) => slot.servant));
+  const quest = ceQuest();
+  return accountForPlan().servants.filter((row) => row.maxRank >= 10 && row.maxRank < 15 &&
+    (!excludedServants.has(row.id) || pinned.has(row.id)) && personInfo.get(row.id)?.growth[14] != null &&
+    engine.canDeploy(quest, personInfo.get(row.id), row.ascension));
+}
+
+function pickLanternServant() {
+  const cards = lanternRecipients().filter(({id}) => !manualLanterns.has(id)).map(({id, rank, maxRank}) => ({
+    id, key: id, maxRank, name: personName(id), portrait: `portraits/svt-${id}.png`,
+    detail: `羁绊 Lv.${rank} / 已解锁 Lv.${maxRank} · 最多可喂 ${15 - maxRank} 个`,
+  }));
+  chooseCard('指定梦火从者', null, null, 0, [{name: '可规划梦火的从者', cards}], (card) => {
+    $('card-picker').close();
+    const maxLevel = fixed15Ids.has(card.id) ? 15 : Math.min(15, card.maxRank + 1);
+    manualLanterns.set(card.id, {id: card.id, maxLevel, mustFinish: false});
+    updateSlot();
+  });
+}
+
+function renderLanternSettings() {
+  const eligible = new Map(lanternRecipients().map((row) => [row.id, row]));
+  const owned = new Map(accountForPlan().servants.map((row) => [row.id, row]));
+  const quest = ceQuest();
+  const pinned = new Set(currentOwnSlots().map((slot) => slot.servant));
+  $('add-lantern-servant').disabled = ![...eligible.keys()].some((id) => !manualLanterns.has(id));
+  $('manual-lanterns').replaceChildren(...[...manualLanterns.values()].map((entry) => {
+    const row = element('div', '', 'manual-lantern-row');
+    const person = owned.get(entry.id);
+    const available = person && person.maxRank >= 10 && (!excludedServants.has(entry.id) || pinned.has(entry.id)) &&
+      engine.canDeploy(quest, personInfo.get(entry.id), person.ascension);
+    const name = element('strong', personName(entry.id));
+    const target = element('label', '最高羁绊等级');
+    const level = element('select');
+    fillChoices(level, [11, 12, 13, 14, 15].map((n) => option(n, `Lv.${n}`)), entry.maxLevel);
+    level.onchange = () => {
+      entry.maxLevel = Number(level.value);
+      if (entry.maxLevel < 15) fixed15Ids.delete(entry.id);
+      updateSlot();
+    };
+    target.append(level);
+    const complete = element('label', '', 'check');
+    const must = element('input');
+    must.type = 'checkbox';
+    must.checked = entry.mustFinish;
+    must.onchange = () => { entry.mustFinish = must.checked; savePlannerCache(); };
+    complete.append(must, element('span', '必须全部喂完并刷满'));
+    const remove = element('button', '移除');
+    remove.type = 'button';
+    remove.onclick = () => { manualLanterns.delete(entry.id); updateSlot(); };
+    row.append(name, target, complete, remove);
+    const description = available ? `已解锁 Lv.${person.maxRank} · 到 Lv.${entry.maxLevel} 还需 ${Math.max(0, entry.maxLevel - person.maxRank)} 个梦火`
+      : '当前关卡或账号下无法为该从者规划梦火。';
+    row.append(element('small', description, 'note manual-lantern-warning'));
+    return row;
+  }));
+}
+
+function renderSlots() {
+  const size = Number($('size').value);
+  const supportPos = Number($('support').value);
+  const allowedGear = (list) => new Set(list.map(({ce, level}) => `${ce.id}:${level}`));
+  const ownKeys = allowedGear(anyOwnCards());
+  const supportKeys = supportPos > 0 ? allowedGear(supportCards()) : new Set();
+  const rows = [];
+  for (let i = 0; i < size; i++) {
+    const slot = locked[i];
+    const isSupport = i + 1 === supportPos;
+    const allowCrown = crownAllowed(i);
+    if (!allowCrown) { slot.grand = false; slot.rewardCe = ''; }
+    if (Boolean(slot.support) !== isSupport) { slot.ce = ''; slot.grand = false; slot.rewardCe = ''; }
+    const allowed = isSupport ? supportKeys : ownKeys;
+    for (const field of ['ce', 'rewardCe']) {
+      if (slot[field] && !otherCEByKey.has(slot[field]) && !allowed.has(slot[field])) slot[field] = '';
+    }
+    slot.support = isSupport;
+    const row = element('div', '', `slot${isSupport ? ' support' : ''}${allowCrown ? ' crown-position' : ''}${slot.grand ? ' crowned' : ''}`);
+    const position = element('span', isSupport ? '助战' : String(i + 1));
+    const servant = element('button', isSupport ? '借用助战' : slot.servant ? personName(slot.servant) : '选择从者', 'slot-choice');
+    servant.type = 'button';
+    servant.disabled = isSupport;
+    servant.setAttribute('aria-label', `第 ${i + 1} 位 · ${servant.textContent}`);
+    servant.onclick = () => pickServant(slot, i);
+    const gear = element('div', '', 'slot-gear');
+    const ce = element('button', slot.ce ? cardName(slot.ce) : '普通礼装', 'slot-choice');
+    ce.type = 'button';
+    ce.onclick = () => pickCE(slot, i, isSupport, false);
+    gear.append(ce);
+    if (slot.grand) {
+      const extra = element('button', slot.rewardCe ? cardName(slot.rewardCe) : '冠位礼装', 'slot-choice crown-choice');
+      extra.type = 'button';
+      extra.onclick = () => pickCE(slot, i, isSupport, true);
+      gear.append(extra);
+    }
+    row.append(position, servant, gear);
+    if (allowCrown) {
+      const crown = element('button', slot.grand ? '已冠位' : '设冠位', 'crown-toggle');
+      crown.type = 'button';
+      crown.disabled = !isSupport && (!slot.servant || (!slot.grand && currentOwnSlots().filter((position) => position.grand).length >= 5));
+      crown.setAttribute('aria-pressed', String(slot.grand));
+      crown.onclick = () => {
+        slot.grand = !slot.grand;
+        if (!slot.grand) slot.rewardCe = '';
+        const count = currentOwnSlots().filter((position) => position.grand).length;
+        if (count > Number($('grand-max').value)) $('grand-max').value = count;
+        updateSlot();
+      };
+      row.append(crown);
+    }
+    if (!isSupport && slot.servant) {
+      const label = element('label', '', 'check slot-bond15');
+      const toggle = element('input');
+      toggle.type = 'checkbox';
+      const id = slot.servant;
+      toggle.checked = fixed15Ids.has(id);
+      toggle.setAttribute('aria-label', `${personName(id)}：允许刷到羁绊 Lv.15`);
+      toggle.onchange = () => {
+        if (toggle.checked) {
+          fixed15Ids.add(id);
+          const entry = manualLanterns.get(id);
+          if (entry) entry.maxLevel = 15;
+        } else {
+          fixed15Ids.delete(id);
+        }
+        updateSlot();
+      };
+      label.append(toggle, element('span', '允许刷到羁绊 Lv.15'));
+      row.append(label);
+    }
+    if (i === 0 || i === 3) rows.push(element('div', i === 0 ? '前排' : '后排', 'slot-heading'));
+    rows.push(row);
+  }
+  $('slots').replaceChildren(...rows);
+  $('crown-note').textContent = $('grand-mode').checked
+    ? '锁定位可手动设置冠位，空位按抓包择优。冠位礼装可单独锁定。'
+    : '所选关卡未启用冠位礼装位。';
+}
+
+function ceDescription(ce, level, support = false) {
+  const effects = engine.ceEffectsForQuest(ce, level, ceQuest(), support);
+  const text = [...new Set(effects.map((e) => [e.rate ? `+${e.rate / 10}%` : '', e.flat ? `+${e.flat}` : ''].filter(Boolean).join(' ')))];
+  const targeted = effects.some((effect) => effect.target?.length || effect.groups?.length || effect.wearer?.length || !effect.team);
+  const outfit = effects.some((effect) => effect.target?.includes(2780) || effect.groups?.some((group) => group.includes(2780)));
+  return `${targeted ? '定向' : '通用'} · ${text.length ? `${support ? '助战 ' : ''}${text.join(' / ')}` : '无羁绊加成'}${support ? '' : ` · COST ${ce.cost}`}${outfit ? ' · 灵衣按简中服实装计算' : ''}`;
+}
+
+function renderExclusions() {
+  const query = $('filter-query').value.trim().toLowerCase();
+  const list = (account?.servants ?? []).map((person) => ({id: person.id, name: personInfo.get(person.id).name,
+    detail: `Lv.${person.rank}/${person.maxRank} · ${fmt(person.points)} 点`}));
+  const rows = [];
+  for (const entry of list) {
+    if (!`${entry.name} ${entry.id} ${entry.detail}`.toLowerCase().includes(query)) continue;
+    const label = element('label', '', 'check filter-row');
+    const checkbox = element('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = excludedServants.has(entry.id);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) excludedServants.add(entry.id);
+      else excludedServants.delete(entry.id);
+      updateExclusionCount();
+      renderLanternSettings();
+      clearResult();
+      savePlannerCache();
+    });
+    const text = element('span', entry.name);
+    text.append(element('small', entry.detail));
+    label.append(checkbox, text);
+    rows.push(label);
+  }
+  $('exclusions').replaceChildren(...(rows.length ? rows : [element('p', '暂无匹配项目。', 'note')]));
+}
+
+function updateExclusionCount() {
+  $('exclude-count').textContent = `已排除 ${excludedServants.size} 位`;
+}
+
+function acceptAccount(parsed, demo = false) {
+  cancelWork();
+  clearResult();
+  account = parsed;
+  accountDemo = demo;
+  for (const id of importedCardIds()) supplementedCEs.delete(`${id}:1`);
+  account.servants.sort((a, b) => personInfo.get(a.id).no - personInfo.get(b.id).no);
+  const pending = account.servants.filter((person) => person.maxRank > 10 && person.points < (personInfo.get(person.id).growth[person.maxRank - 1] ?? 0)).length;
+  const details = [`${account.servants.length} 位可用从者`, `${account.inventory.length} 种持有羁绊礼装`, `${pending} 位梦火未满`];
+  if (parsed.ignored.storage) details.push(`灵基保管室 ${parsed.ignored.storage} 位未计入`);
+  if (parsed.ignored.unknown) details.push(`资料未收录 ${parsed.ignored.unknown} 位`);
+  if (parsed.ignored.missing) details.push(`缺少点数字段 ${parsed.ignored.missing} 位`);
+  $('import-status').textContent = `${demo ? '示例账号' : '已导入精确点数'} · ${details.join(' · ')}`;
+  const importedIds = new Set(account.servants.map((person) => person.id));
+  for (const slot of locked) {
+    if (slot.servant && !importedIds.has(slot.servant) && !manualPeople.has(slot.servant)) {
+      slot.servant = null;
+      slot.grand = false;
+      slot.rewardCe = '';
+    }
+  }
+  updateExclusionCount();
+  renderSlots();
+  renderExclusions();
+  renderCEPool();
+  renderLanternSettings();
+  updateRunButton();
+  savePlannerCache(questProfiles.has($('quest').value));
+}
+
+async function importFile(file) {
+  if (!file) return;
+  try {
+    acceptAccount(engine.readCapture(JSON.parse((await file.text()).replace(/^\uFEFF/, '')), catalog));
+  } catch (error) {
+    setError(error instanceof SyntaxError ? '无法解析此文件。请选择已解密的完整 JSON 抓包。' : error.message);
+  }
+}
+
+function demoAccount() {
+  const people = catalog.servants.filter((p) => p.id !== 800100 && p.growth.length >= 12).slice(0, 7);
+  const inventory = catalog.ces.filter((ce) => ce.cn && ce.variants[1].own.some((e) => e.team && !e.target?.length && !e.groups?.length && !e.field?.length && !e.event && (e.rate === 50 || e.flat > 0)))
+    .slice(0, 7).map((ce) => ({id: ce.id, levels: [1]}));
+  return {servants: people.map((p, i) => ({id: p.id, rank: i === 0 ? 10 : 9, maxRank: i === 0 ? 11 : 10,
+    points: i === 0 ? p.growth[10] - 21000 : p.growth[9] - 19000 - i * 2000, ascension: 4, grand: false})),
+    inventory, ignored: {storage: 0, unknown: 0, missing: 0}};
+}
+
+function syncMode() {
+  const all = $('mode').value === 'all';
+  $('run-label').hidden = all;
+  $('level-label').firstChild.textContent = all ? '全员目标等级' : '羁绊计分上限';
+  syncSwitchSettings();
+  clearResult();
+}
+
+function syncSwitchSettings() {
+  const enabled = $('fewer-switches').checked;
+  $('switch-extra-runs-row').hidden = !enabled;
+  $('switch-extra-runs').disabled = !enabled;
+}
+
+function configFromForm() {
+  const base = presets.get($('quest').value);
+  const support = Number($('support').value);
+  return {
+    quest: {...base, grand: $('grand-mode').checked, name: base?.name ?? '自定义关卡', ap: numberIn('quest-ap'), bond: numberIn('quest-bond')},
+    mode: $('mode').value, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
+    runLimit: $('mode').value === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
+    finishLanterns: $('lantern').checked,
+    autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
+    manualLanterns: [...manualLanterns.values()],
+    eventBonus: $('event').checked, frontBonus: $('front').checked,
+    onlyCnSupport: $('region').value === 'CN', grandMax: $('grand-mode').checked ? numberIn('grand-max') ?? 0 : 0,
+    exact: $('exact').checked, switchExtraRuns: $('fewer-switches').checked ? numberIn('switch-extra-runs') : null,
+    supplementedCEs: [...supplementedCEs], excludedServants: [...excludedServants],
+    declaredCEs: currentOwnSlots().flatMap((slot) => [slot.ce, slot.rewardCe].filter(Boolean)),
+    slots: locked.slice(0, Number($('size').value)).map((slot, i) => ({support: i + 1 === support,
+      servant: i + 1 === support ? null : slot.servant, ce: slot.ce || null, grand: slot.grand,
+      rewardCe: slot.rewardCe || null, allowFixed15: i + 1 !== support && fixed15Ids.has(slot.servant)})),
+  };
+}
+
+function accountForPlan() {
+  const servants = new Map((account?.servants ?? []).map((person) => [person.id, person]));
+  for (const slot of currentOwnSlots()) {
+    if (!servants.has(slot.servant) && manualPeople.has(slot.servant)) servants.set(slot.servant, manualPeople.get(slot.servant));
+  }
+  return {servants: [...servants.values()], inventory: account?.inventory ?? []};
+}
+
+function cancelWork() {
+  if (!worker) return;
+  worker.terminate();
+  worker = null;
+  $('cancel').hidden = true;
+  updateRunButton();
+}
+
+function calculate(event) {
+  event.preventDefault();
+  if (!canPlan() || worker) return;
+  clearResult();
+  const config = configFromForm();
+  const script = `const createBondEngine = ${createBondEngine.toString()};
+    self.onmessage = ({data:{catalog,account,config}}) => {
+      try { postMessage({result: createBondEngine().plan(catalog, account, config, (progress) => postMessage({progress}))}); }
+      catch(error) { postMessage({error:error.message}); }
+    };`;
+  const url = URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
+  try {
+    worker = new Worker(url);
+  } catch (error) {
+    setError('无法启动计算线程。请使用 Edge 或 Chrome 打开本地应用。');
+    return;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  $('run').disabled = true;
+  $('cancel').hidden = false;
+  $('working').textContent = '正在计算编成…';
+  worker.onmessage = ({data}) => {
+    if (data.progress) {
+      const p = data.progress;
+      $('working').textContent = p.reducingSwitches ? '正在搜索更少换队的方案…'
+        : p.verifying && config.exact ? '已找到方案，正在检查最优性…' : `已规划 ${fmt(p.runs)} 局…`;
+      return;
+    }
+    cancelWork();
+    $('working').textContent = '';
+    if (data.error) { setError(data.error); return; }
+    result = data.result;
+    showingFewer = Boolean(result.switchSearch?.alternative);
+    resultConfig = config;
+    renderResult();
+  };
+  worker.onerror = () => { cancelWork(); setError('本地计算线程启动失败。请试用 Edge 或 Chrome。'); };
+  worker.postMessage({catalog: {servants: catalog.servants, ces: catalog.ces, rateCap: catalog.rateCap}, account: accountForPlan(), config});
+}
+
+const personName = (id) => personInfo.get(id)?.name ?? `${id}`;
+
+function showPlannerTab(results, scroll = false) {
+  const showResults = Boolean(results && result);
+  $('planner-input').hidden = showResults;
+  $('result').hidden = !showResults;
+  $('team-tab').setAttribute('aria-pressed', String(!showResults));
+  $('results-tab').setAttribute('aria-pressed', String(showResults));
+  if (scroll) window.scrollTo(0, 0);
+}
+
+function visiblePlan() { return showingFewer ? result?.switchSearch?.alternative : result; }
+
+function renderSwitchComparison(baseline) {
+  const search = baseline.switchSearch;
+  const choices = $('plan-choice');
+  const status = $('switch-search-note');
+  choices.hidden = !search?.alternative;
+  status.hidden = !search;
+  if (!search) return;
+  const all = resultConfig.mode === 'all';
+  const alternative = search.alternative;
+  if (alternative) {
+    choices.replaceChildren(...[[baseline, '原方案', false], [alternative, '少换队方案', true]].map(([plan, title, selected]) => {
+      const button = element('button', '', 'plan-tab');
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(showingFewer === selected));
+      button.append(element('strong', title), element('span', `${fmt(plan.runs)} 局 · ${fmt(plan.ap)} AP · 换队 ${fmt(plan.switches)} 次`),
+        element('small', `${fmt(plan.total)} 有效羁绊`));
+      button.onclick = () => { showingFewer = selected; renderResult(); };
+      return button;
+    }));
+  }
+  const outcome = alternative ? search.provenSwitches ? '按当前模型已证明换队次数最少。' : ''
+    : search.goalUnavailable ? '目标羁绊受当前已解锁上限限制。'
+    : search.baselineSwitches === 0 && search.provenSwitches ? '原方案已无需换队。'
+    : search.provenSwitches ? '按当前模型，原方案已达到最少换队次数。'
+    : '本次搜索未找到满足目标且换队更少的方案。';
+  const goal = all ? '让全员达标' : '保留原方案给每位从者的有效羁绊';
+  const tradeoff = alternative && alternative.runs > baseline.runs && alternative.switches < baseline.switches
+    ? `多打 ${fmt(alternative.runs - baseline.runs)} 局，少换队 ${fmt(baseline.switches - alternative.switches)} 次。` : '';
+  status.textContent = `最多 ${fmt(search.ceiling)} 局，${goal}。${tradeoff}${outcome}`;
+}
+
+function renderResult() {
+  renderSwitchComparison(result);
+  renderSelectedPlan(visiblePlan());
+}
+
+function renderSelectedPlan(result) {
+  const all = resultConfig.mode === 'all';
+  const values = [[result.runs, '计划局数'], [result.ap, '消耗 AP'], [result.total, '有效羁绊'], [result.switches, '换队次数'],
+    [result.steps.reduce((n, step) => n + (step.tea ? step.runs : 0), 0), '使用茶壶']];
+  $('metrics').replaceChildren(...values.map(([value, label]) => {
+    const tile = element('div', '', 'metric');
+    tile.append(element('strong', fmt(value)), document.createTextNode(label));
+    return tile;
+  }));
+  const notes = [];
+  if (all && resultConfig.quest.classLabel) notes.push(`达标范围：${result.eligible} 位可上阵的 ${resultConfig.quest.classLabel}。`);
+  if (showingFewer) notes.push('当前找到的少换队方案。');
+  else if (result.proven) notes.push('按当前模型已证明全局最优。');
+  else if (result.noGoalWithinBudget) notes.push('已证明当前预算无法让全员达标。');
+  else notes.push('当前找到的轮换方案。尚未证明全局最优。');
+  if (!result.proven && !result.unsupported.length && !result.missingThresholds.length) {
+    if (all && result.bounds.lowerBound != null) notes.push(`理论最少 ${fmt(result.bounds.lowerBound)} 局。`);
+    if (!all && result.bounds.upperBound != null) notes.push(`理论上限 ${fmt(result.bounds.upperBound)} 点。`);
+  }
+  if (!all && result.limit > result.runs) notes.push(`剩余预算 ${fmt(result.limit - result.runs)} 局。`);
+  if (result.stalled) notes.push('未找到还能得分的可行编成。');
+  if (!result.eligible) notes.push('当前筛选和编成下没有可纳入的从者。');
+  if (result.unsupported.length) notes.push(`存在未计算的关卡限制（${result.unsupported.join('、')}）。`);
+  if (result.missingThresholds.length) notes.push(`${result.missingThresholds.length} 位从者缺少目标等级或解锁等级点数。`);
+  const lantern = result.lanternPlan;
+  if (lantern) {
+    notes.push(`梦火使用：指定 ${lantern.manualSpent}/${lantern.manualBudget}，自动 ${lantern.autoSpent}/${lantern.autoBudget}。`);
+    if (!lantern.complete) notes.push('当前方案还有必须喂完或刷满的梦火目标。');
+  }
+  $('lantern-shortfall-section').hidden = !lantern?.unmet.length;
+  $('lantern-shortfalls').replaceChildren(...(lantern?.unmet ?? []).map(({id, gap}) =>
+    element('p', `${personName(id)} · 指定上限还差 ${fmt(gap)} 点`, 'filter-row note')));
+  $('proof').textContent = notes.join(' ');
+  $('shortfall-section').hidden = result.shortfalls.length === 0;
+  $('shortfall-section').open = false;
+  $('shortfall-title').textContent = `${result.shortfalls.length} 位距设定等级尚有缺口`;
+  $('shortfalls').replaceChildren(...[...result.shortfalls].sort((a, b) => b.gap - a.gap).map((p) =>
+    element('p', `${personName(p.id)} · ${fmt(p.gap)} 点${p.lockedCap ? ' · 需解锁羁绊上限' : ''}`, 'filter-row note')));
+  let runs = 0;
+  const feedNotes = new Map();
+  for (const feed of result.feeds ?? []) {
+    if (!feedNotes.has(feed.afterRun)) feedNotes.set(feed.afterRun, []);
+    const when = feed.afterRun === 0 ? '开打前' : `第 ${fmt(feed.afterRun)} 局后`;
+    feedNotes.get(feed.afterRun).push(element('p', `${when}，给${personName(feed.id)}喂 1 个梦火（解锁 Lv.${feed.level}）`, 'note stage-note lantern-feed'));
+  }
+  $('stages').replaceChildren(...(feedNotes.get(0) ?? []), ...result.steps.map((step, i) => {
+    const start = runs + 1;
+    runs += step.runs;
+    const detail = element('details', '', 'stage');
+    detail.open = i < 3;
+    const range = !step.runs ? '参考编成' : start === runs ? `第 ${fmt(start)} 局` : `第 ${fmt(start)}–${fmt(runs)} 局`;
+    const label = element('summary', step.runs ? `${range}（共 ${fmt(step.runs)} 局）` : range);
+    const credited = step.gains.reduce((n, [, gain]) => n + gain, 0);
+    label.append(element('span', step.fillOnly ? `COST ${step.cost} · 每局理论羁绊 ${fmt(step.rawBond)} 点`
+      : `COST ${step.cost} · ${fmt(credited)} 点${step.tea ? ' · 茶壶' : ''}`));
+    const table = element('table');
+    const head = element('thead');
+    const header = element('tr');
+    for (const name of ['位置', '从者', '礼装', '计入羁绊']) header.append(element('th', name));
+    head.append(header);
+    const body = element('tbody');
+    const gains = new Map(step.gains);
+    step.members.forEach((id, pos) => {
+      const isSupport = resultConfig.slots[pos].support;
+      if (id == null && !isSupport) return;
+      const row = element('tr');
+      const cards = step.cards[pos].flatMap((ce, index) => {
+        if (!ce) return [];
+        const effects = ceInfo.get(ce.id)?.variants[ce.level].support ?? [];
+        const rate = isSupport && effects.length && effects.every((e) => e.team && !e.event && !e.field?.length && !e.target?.length && !e.groups?.length && !e.wearer?.length && !e.wearerTrait)
+          ? effects.reduce((total, effect) => total + effect.rate, 0) : 0;
+        return [`${index ? '冠位 · ' : ''}${ce.name}${variantText(ce.level)}${rate ? ` · 助战 +${rate / 10}%` : ''}`];
+      }).join(' / ');
+      const wearer = `${isSupport ? '助战' : personName(id)}${step.grand.includes(pos) ? '〔冠位〕' : ''}`;
+      const nameCell = element('td');
+      const icon = !isSupport && classImage(personInfo.get(id)?.classId, 'servant-class-icon');
+      if (icon) nameCell.append(icon);
+      nameCell.append(document.createTextNode(wearer));
+      row.append(element('td', String(pos + 1)), nameCell, element('td', cards || '—'),
+        element('td', gains.has(id) ? `+${fmt(gains.get(id))}` : '—'));
+      body.append(row);
+    });
+    table.append(head, body);
+    detail.append(label, table);
+    if (step.bond15.length) {
+      detail.append(element('p', `本段梦火的指引 +${step.bond15.length * 25}% · ${step.bond15.map(personName).join('、')}`, 'note stage-note'));
+    }
+    if (step.reached.length) {
+      detail.append(element('p', `本段达标 Lv.${resultConfig.level} · ${step.reached.map(personName).join('、')}`, 'note stage-note'));
+    } else if (step.runs) {
+      detail.append(element('p', '本段无新增达标', 'note stage-note'));
+    }
+    if (step.reached15.length && resultConfig.level !== 15) {
+      detail.append(element('p', `本段升至 Lv.15 · ${step.reached15.map(personName).join('、')}`, 'note stage-note'));
+    }
+    if (step.runs && feedNotes.has(runs)) detail.append(...feedNotes.get(runs));
+    return detail;
+  }));
+  $('results-tab').disabled = false;
+  showPlannerTab(true, true);
+}
+
+function saveCsv() {
+  const result = visiblePlan();
+  if (!result) return;
+  const csvCell = (value) => {
+    const cell = String(value);
+    const safe = /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
+    return `"${safe.replaceAll('"', '""')}"`;
+  };
+  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15']];
+  let end = 0;
+  for (const step of result.steps) {
+    const start = end + 1;
+    end += step.runs;
+    const gains = new Map(step.gains);
+    step.members.forEach((id, i) => {
+      const isSupport = resultConfig.slots[i].support;
+      if (id == null && !isSupport) return;
+      rows.push([step.runs ? start : '', step.runs ? end : '', i + 1, isSupport ? '助战' : personName(id), ...step.cards[i].map((ce) =>
+        ce ? `${ce.name}${variantText(ce.level)}` : ''), gains.get(id) ?? 0, step.tea ? '使用' : '',
+        step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '']);
+    });
+  }
+  const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
+  if (globalThis.AndroidPlanner?.saveCsv) {
+    globalThis.AndroidPlanner.saveCsv(csv);
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
+  const link = element('a');
+  link.href = url;
+  link.download = '羁绊轮换.csv';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+$('version').textContent = `游戏资料 ${catalog.version}`;
+$('cost').value = catalog.maxCost;
+fillChoices($('size'), Array.from({length: 6}, (_, i) => option(i + 1, `${i + 1} 位`)), 6);
+fillChoices($('level'), Array.from({length: 16}, (_, i) => option(i + 1, `Lv.${i + 1}`)), 10);
+syncSwitchSettings();
+updateQuest();
+const initialQuestFields = readFields(questFields);
+updateExclusionCount();
+renderExclusions();
+renderCEPool();
+renderLanternSettings();
+$('file').addEventListener('change', (event) => { importFile(event.target.files[0]); event.target.value = ''; });
+$('sample').addEventListener('click', () => acceptAccount(demoAccount(), true));
+for (const name of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(name, (event) => {
+  event.preventDefault();
+  $('drop').classList.toggle('drag', name === 'dragover');
+  if (name === 'drop') importFile(event.dataTransfer.files[0]);
+});
+$('team-tab').addEventListener('click', () => showPlannerTab(false, true));
+$('results-tab').addEventListener('click', () => showPlannerTab(true, true));
+$('mode').addEventListener('change', syncMode);
+$('fewer-switches').addEventListener('change', syncSwitchSettings);
+$('size').addEventListener('change', () => { refreshSupport(availableSupport(presets.get($('quest').value))); updateRunButton(); clearResult(); savePlannerCache(); });
+$('support').addEventListener('change', updateSlot);
+$('region').addEventListener('change', updateSlot);
+$('grand-mode').addEventListener('change', () => {
+  $('grand-max').disabled = !$('grand-mode').checked;
+  if ($('grand-mode').checked && !Number($('grand-max').value)) $('grand-max').value = 1;
+  updateSlot();
+});
+$('picker-close').addEventListener('click', () => $('card-picker').close());
+$('add-ce').addEventListener('click', addCE);
+$('add-lantern-servant').addEventListener('click', pickLanternServant);
+$('filter-query').addEventListener('input', () => { renderExclusions(); savePlannerCache(); });
+$('planner').addEventListener('submit', calculate);
+$('planner').addEventListener('input', (event) => {
+  if (event.target.id === 'filter-query') return;
+  if (worker) { cancelWork(); $('working').textContent = '设置已变更，请重新计算。'; }
+  clearResult();
+  savePlannerCache();
+});
+$('cancel').addEventListener('click', () => { cancelWork(); $('working').textContent = '已停止计算。'; });
+$('export').addEventListener('click', saveCsv);

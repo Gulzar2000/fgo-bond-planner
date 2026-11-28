@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>FGO 羁绊规划器</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="catalog.js"></script>
+  <script defer src="quest-index.js"></script>
+  <script defer src="quest-classes.js"></script>
+  <script defer src="engine.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="quests.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell topbar">
+      <div class="brand"><button type="button" id="navigate-back" class="back-action" aria-label="返回" hidden>‹</button><h1 id="screen-title">关卡</h1></div>
+      <span class="version" id="version"></span>
+    </div>
+  </header>
+  <main class="shell">
+    <section id="quest-library" aria-label="关卡列表">
+      <div class="library-controls">
+        <label>搜索关卡<input id="library-search" type="search" placeholder="名称、章节或关卡 ID"></label>
+        <div class="grid two">
+          <label>类型<select id="library-type"></select></label>
+          <label>章节 / 活动<select id="library-war"></select></label>
+        </div>
+      </div>
+      <div class="section-top library-heading"><span class="note" id="library-count" role="status"></span><button type="button" id="manual-planner">自定义关卡</button></div>
+      <div class="quest-list" id="library-rows"></div>
+      <button id="library-more" type="button" class="more-button" hidden>加载更多</button>
+    </section>
+    <section id="quest-details" aria-label="关卡详情" hidden></section>
+    <div id="planner-screen" hidden>
+    <div id="active-quest" class="quest-context"></div>
+    <div class="planner-tabs" role="group" aria-label="羁绊规划页面">
+      <button type="button" id="team-tab" aria-pressed="true">编成</button>
+      <button type="button" id="results-tab" aria-pressed="false" disabled>结果</button>
+    </div>
+    <div id="planner-input">
+    <section class="import-panel" id="drop" aria-labelledby="import-title">
+      <div><h2 id="import-title">账号抓包</h2><p id="import-status" aria-live="polite">导入已解密的 toplogin JSON。文件只在本机浏览器内读取。</p></div>
+      <div class="actions"><label class="button primary" for="file">选择抓包</label><input id="file" type="file" accept=".json,.txt,application/json" class="file-input"><button type="button" id="sample">试用示例</button></div>
+    </section>
+    <p id="cache-warning" class="note" hidden>当前环境无法保存本机设置。</p>
+
+    <form id="planner">
+      <div class="workspace">
+        <div class="column">
+          <section class="panel">
+            <div class="section-top"><h2>关卡与预算</h2></div>
+            <input id="quest" type="hidden" value="custom">
+            <p class="note" id="quest-note"></p>
+            <div class="grid two">
+              <label>每局 AP<input id="quest-ap" type="number" min="0" required></label>
+              <label>基础羁绊<input id="quest-bond" type="number" min="0" required></label>
+              <label>规划目标<select id="mode"><option value="runs">指定预算内最大化羁绊</option><option value="all">全员达到目标等级</option></select></label>
+              <label id="level-label">羁绊计分上限<select id="level"></select></label>
+              <label id="run-label">局数上限<input id="runs" type="number" min="1" placeholder="留空则使用 AP 上限" value="100"></label>
+              <label>AP 上限<input id="ap" type="number" min="1" placeholder="不限"></label>
+              <label>可用茶壶数<input id="tea" type="number" min="0" value="0" required></label>
+              <label>茶壶倍率<select id="multiplier"><option value="2">2 倍</option><option value="3">3 倍</option></select></label>
+            </div>
+            <label class="check"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>可超过计分上限，刷到已解锁等级。需要让锁定从者超过计分上限刷到 Lv.15 时，请在对应从者的位置勾选。</small></span></label>
+            <label class="check"><input type="checkbox" id="fewer-switches"><span><strong>减少换队</strong><small>保持羁绊目标，在原方案局数加上允许的局数后，搜索换队更少的方案。</small></span></label>
+            <label id="switch-extra-runs-row" hidden>允许增加的局数<input type="number" id="switch-extra-runs" min="0" step="1" value="0" required disabled></label>
+          </section>
+
+          <section class="panel" id="lantern-settings">
+            <div class="section-top"><h2>梦火规划</h2><button id="add-lantern-servant" type="button">指定从者</button></div>
+            <p class="note">指定从者的最高等级后，按当前已解锁等级计算梦火数量。锁定从者勾选允许刷到 Lv.15 时，按指定梦火规划解锁到 Lv.15。</p>
+            <div id="manual-lanterns" class="manual-lanterns"></div>
+            <div class="grid two lantern-auto">
+              <label>自动分配的梦火数量<input id="auto-lanterns" type="number" min="0" step="1" value="0" required></label>
+              <label class="check"><input id="auto-lanterns-finish" type="checkbox">自动分配的梦火必须全部喂完并刷满</label>
+            </div>
+          </section>
+
+          <section class="panel" id="ce-pool">
+            <div class="section-top"><h2>自有礼装候选</h2><button type="button" id="add-ce">附加礼装</button></div>
+            <p id="ce-pool-count" class="note"></p>
+            <div id="supplemented-ces" class="check-list"></div>
+          </section>
+
+          <details class="panel filters">
+            <summary>从者排除 <span id="exclude-count"></span></summary>
+            <p class="note">选中即排除自动编入。手动锁定的编成优先。</p>
+            <label>名称 / ID<input id="filter-query" type="search" placeholder="搜索"></label>
+            <div class="check-list" id="exclusions"></div>
+          </details>
+        </div>
+
+        <div class="column">
+          <section class="panel">
+            <div class="section-top"><h2>编成</h2><span class="note">点选从者或礼装可锁定</span></div>
+            <div class="grid two">
+              <label>COST 上限<input id="cost" type="number" min="0" required></label>
+              <label>编成位置<select id="size"></select></label>
+              <label>助战位置<select id="support"></select></label>
+              <label>助战礼装范围<select id="region"><option value="CN">国服已收录</option><option value="ALL">所有已收录</option></select></label>
+            </div>
+            <div class="slots" id="slots"></div>
+            <p class="note slot-note" id="crown-note"></p>
+            <details class="advanced" open>
+              <summary>其他编成设置</summary>
+              <div class="grid two">
+                <label>自有冠位人数上限<input id="grand-max" type="number" min="0" max="5" value="0"></label>
+                <label class="check" id="grand-mode-row"><input id="grand-mode" type="checkbox">启用冠位编成</label>
+              </div>
+              <label class="check"><input id="front" type="checkbox" checked>前排羁绊加成</label>
+              <label class="check"><input id="event" type="checkbox" checked>采用已收录的关卡活动羁绊被动</label>
+              <label class="check"><input id="exact" type="checkbox" checked>尝试证明全局最优</label>
+            </details>
+          </section>
+
+        </div>
+      </div>
+      <div class="run-bar">
+        <button type="submit" class="button primary" id="run" disabled>计算轮换</button>
+        <button type="button" id="cancel" hidden>停止</button>
+        <span id="working" role="status"></span>
+      </div>
+    </form>
+
+    <p id="error" class="error" role="alert" hidden></p>
+    </div>
+    <section class="results" id="result" hidden aria-labelledby="results-title">
+      <div class="section-top"><h2 id="results-title">轮换方案</h2><button type="button" id="export">导出 CSV</button></div>
+      <div id="plan-choice" class="plan-choice" role="group" aria-label="对照方案" hidden></div>
+      <p id="switch-search-note" class="note" hidden></p>
+      <div class="metrics" id="metrics"></div>
+      <p class="note" id="proof"></p>
+      <details id="lantern-shortfall-section" class="panel filters" hidden><summary>梦火达标缺口</summary><div class="check-list" id="lantern-shortfalls"></div></details>
+      <details id="shortfall-section" class="panel filters" hidden><summary id="shortfall-title"></summary><div class="check-list" id="shortfalls"></div></details>
+      <div class="stages" id="stages"></div>
+    </section>
+    </div>
+  </main>
+  <dialog id="card-picker" aria-labelledby="picker-title">
+    <div class="section-top picker-bar"><h2 id="picker-title"></h2><button type="button" id="picker-close">关闭</button></div>
+    <div class="picker-content" id="picker-content"></div>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,191 @@
+package io.fgobond.planner;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.graphics.Insets;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.WindowInsets;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+
+public final class PlannerActivity extends Activity {
+    private static final String HOST = "appassets.androidplatform.net";
+    private static final String HOME = "https://" + HOST + "/assets/index.html";
+    private static final int OPEN_CAPTURE = 20;
+    private static final int SAVE_CSV = 21;
+    private WebView web;
+    private ValueCallback<Uri[]> pendingFile;
+    private String pendingCsv;
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xff122d39);
+        web = new WebView(this);
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                Insets padding = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
+                view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+                return insets;
+            });
+            root.requestApplyInsets();
+        }
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        web.getSettings().setAllowFileAccess(false);
+        web.getSettings().setAllowContentAccess(true);
+        web.addJavascriptInterface(new CsvBridge(), "AndroidPlanner");
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return !isAppAsset(request.getUrl()) || !"/assets/index.html".equals(request.getUrl().getPath());
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri url = request.getUrl();
+                if (!isAppAsset(url)) return missing();
+                String path = url.getPath();
+                if (path != null && path.matches("/assets/(portraits/(svt|ce)|class-icons/class)-[0-9]+\\.png")) {
+                    try {
+                        return new WebResourceResponse("image/png", null, getAssets().open(path.substring(8)));
+                    } catch (IOException error) {
+                        return missing();
+                    }
+                }
+                String asset = url.getLastPathSegment();
+                String type;
+                switch (asset == null ? "" : asset) {
+                    case "index.html": type = "text/html"; break;
+                    case "style.css": type = "text/css"; break;
+                    case "catalog.js":
+                    case "quest-index.js":
+                    case "quest-classes.js":
+                    case "engine.js":
+                    case "quests.js":
+                    case "app.js": type = "text/javascript"; break;
+                    default: return missing();
+                }
+                if (!("/assets/" + asset).equals(url.getPath())) return missing();
+                try {
+                    return new WebResourceResponse(type, "UTF-8", getAssets().open(asset));
+                } catch (IOException error) {
+                    return missing();
+                }
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                finishFile(null);
+                pendingFile = callback;
+                Intent file = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                file.setType("*/*");
+                file.addCategory(Intent.CATEGORY_OPENABLE);
+                try {
+                    startActivityForResult(file, OPEN_CAPTURE);
+                } catch (ActivityNotFoundException error) {
+                    finishFile(null);
+                    notifyUser("找不到系统文件选择器");
+                }
+                return true;
+            }
+        });
+        web.loadUrl(HOME);
+    }
+
+    private static boolean isAppAsset(Uri url) {
+        return "https".equals(url.getScheme()) && HOST.equals(url.getHost()) && url.getPort() == -1;
+    }
+
+    private static WebResourceResponse missing() {
+        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", Collections.emptyMap(),
+                new ByteArrayInputStream(new byte[0]));
+    }
+
+    private void finishFile(Uri uri) {
+        if (pendingFile == null) return;
+        ValueCallback<Uri[]> callback = pendingFile;
+        pendingFile = null;
+        callback.onReceiveValue(uri == null ? null : new Uri[]{uri});
+    }
+
+    private void notifyUser(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    public final class CsvBridge {
+        @JavascriptInterface
+        public void saveCsv(String csv) {
+            runOnUiThread(() -> {
+                if (csv == null || pendingCsv != null) return;
+                Intent file = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                file.setType("text/csv");
+                file.addCategory(Intent.CATEGORY_OPENABLE);
+                file.putExtra(Intent.EXTRA_TITLE, "羁绊轮换.csv");
+                pendingCsv = csv;
+                try {
+                    startActivityForResult(file, SAVE_CSV);
+                } catch (ActivityNotFoundException error) {
+                    pendingCsv = null;
+                    notifyUser("找不到可保存 CSV 的文件应用");
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+        if (request == OPEN_CAPTURE) finishFile(uri);
+        if (request != SAVE_CSV) return;
+        String csv = pendingCsv;
+        pendingCsv = null;
+        if (uri == null || csv == null) return;
+        try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
+            if (stream == null) throw new IOException("No output stream");
+            stream.write(csv.getBytes(StandardCharsets.UTF_8));
+            notifyUser("已保存羁绊轮换 CSV");
+        } catch (IOException | SecurityException error) {
+            notifyUser("无法写入所选文件");
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        web.evaluateJavascript("(() => {const picker = document.getElementById('card-picker');"
+                + "if (!picker?.open) return false; picker.close(); return true;})()", handled -> {
+            if ("true".equals(handled)) return;
+            if (web.canGoBack()) web.goBack();
+            else super.onBackPressed();
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        finishFile(null);
+        web.destroy();
+        super.onDestroy();
+    }
+}
