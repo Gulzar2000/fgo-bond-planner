@@ -14,7 +14,9 @@ const otherCEByKey = new Map(engine.otherCEs.map((ce) => [`${ce.id}:0`, ce]));
 const questKey = (quest) => `${quest.id}/${quest.phase}`;
 const presets = new Map(catalog.quests.map((quest) => [questKey(quest), quest]));
 const blankSlot = () => ({servant: null, ce: '', grand: false, rewardCe: '', support: false});
-const locked = Array.from({length: 6}, blankSlot);
+let locked = Array.from({length: 6}, blankSlot);
+let formations = [{locked}];
+let activeFormation = 0;
 const manualPeople = new Map();
 const excludedServants = new Set();
 const supplementedCEs = new Set();
@@ -112,7 +114,8 @@ function savePlannerCache(saveQuest = true) {
   try {
     const quest = $('quest').value;
     if (saveQuest) {
-      questProfiles.set(quest, {fields: readFields(questFields), locked: locked.map((slot) => ({...slot})),
+      questProfiles.set(quest, {fields: readFields(questFields), formations: formationDrafts().map((draft) =>
+        ({...draft, locked: draft.locked.map((slot) => ({...slot}))})), activeFormation,
         fixed15Ids: [...fixed15Ids], excludedServants: [...excludedServants], supplementedCEs: [...supplementedCEs],
         manualLanterns: [...manualLanterns.values()]});
     }
@@ -145,7 +148,9 @@ function openQuestProfile(key) {
   const saved = questProfiles.get(key) ?? {};
   const realCEExists = (key) => typeof key === 'string' && /^[0-9]+:[01]$/.test(key) && ceInfo.has(Number(key.split(':')[0]));
   const ceExists = (key) => otherCEByKey.has(key) || realCEExists(key);
-  locked.forEach((slot) => Object.assign(slot, blankSlot()));
+  locked = Array.from({length: 6}, blankSlot);
+  formations = [{locked}];
+  activeFormation = 0;
   fixed15Ids.clear();
   manualLanterns.clear();
   supplementedCEs.clear();
@@ -165,14 +170,22 @@ function openQuestProfile(key) {
   for (const key of list(saved.supplementedCEs)) if (realCEExists(key)) supplementedCEs.add(key);
   for (const id of importedCardIds()) supplementedCEs.delete(`${id}:1`);
   for (const id of list(saved.excludedServants)) if (personInfo.has(id)) excludedServants.add(id);
-  for (const [index, item] of list(saved.locked).slice(0, locked.length).entries()) {
-    if (!item) continue;
-    Object.assign(locked[index], {servant: personInfo.has(item.servant) ? item.servant : null,
-      support: Boolean(item.support), ce: ceExists(item.ce) ? item.ce : '',
-      grand: Boolean(item.grand), rewardCe: ceExists(item.rewardCe) ? item.rewardCe : ''});
-  }
+  const defaultSize = Number($('size').value);
+  const defaultSupport = Number(saved.fields?.support ?? availableSupport(presets.get(key)));
+  const savedFormations = list(saved.formations).filter((draft) => Array.isArray(draft?.locked));
+  formations = (savedFormations.length ? savedFormations : [{locked: list(saved.locked)}]).map((draft) => ({
+    size: Number.isInteger(draft.size) && draft.size >= 1 && draft.size <= 6 ? draft.size : defaultSize,
+    support: Number.isInteger(draft.support) && draft.support >= 0 && draft.support <= 6 ? draft.support : defaultSupport,
+    locked: Array.from({length: 6}, (_, i) => {
+      const item = draft.locked[i] ?? {};
+      return {servant: personInfo.has(item.servant) ? item.servant : null,
+        support: Boolean(item.support), ce: ceExists(item.ce) ? item.ce : '',
+        grand: Boolean(item.grand), rewardCe: ceExists(item.rewardCe) ? item.rewardCe : ''};
+    }),
+  }));
   $('grand-max').disabled = !$('grand-mode').checked;
-  refreshSupport(saved.fields?.support ?? availableSupport(presets.get($('quest').value)));
+  const active = saved.activeFormation;
+  showFormation(Number.isInteger(active) && active >= 0 && active < formations.length ? active : 0);
   syncMode();
   updateExclusionCount();
   renderExclusions();
@@ -194,11 +207,47 @@ function clearResult() {
 }
 
 function canPlan() {
-  return Boolean(account || currentOwnSlots().some((slot) => manualPeople.has(slot.servant)));
+  return Boolean(account || allOwnSlots().some((slot) => manualPeople.has(slot.servant)));
 }
 
 function currentOwnSlots() {
   return locked.slice(0, Number($('size').value)).filter((_, index) => index + 1 !== Number($('support').value));
+}
+
+function formationDrafts() {
+  const current = {locked, size: Number($('size').value), support: Number($('support').value)};
+  return formations.map((draft, i) => i === activeFormation ? current : draft);
+}
+
+function allOwnSlots() {
+  return formationDrafts().flatMap(({locked, size, support}) => locked.slice(0, size).filter((_, i) => i + 1 !== support));
+}
+
+function showFormation(index) {
+  activeFormation = index;
+  const draft = formations[index];
+  locked = draft.locked;
+  $('size').value = draft.size;
+  refreshSupport(draft.support);
+  $('formation-select').replaceChildren(...formations.map((_, i) => option(i, `编队 ${i + 1}`)));
+  $('formation-select').value = index;
+  $('formation-remove').disabled = formations.length < 2;
+}
+
+function editFormation(action) {
+  formations = formationDrafts();
+  let next = activeFormation;
+  if (action === 'copy') {
+    const draft = formations[activeFormation];
+    next = formations.length;
+    formations.push({...draft, locked: draft.locked.map((slot) => ({...slot}))});
+  } else if (action === 'remove') {
+    if (formations.length < 2) return;
+    formations.splice(activeFormation, 1);
+    next = Math.min(activeFormation, formations.length - 1);
+  }
+  showFormation(next);
+  updateSlot();
 }
 
 function updateRunButton() {
@@ -479,7 +528,7 @@ function addCE() {
 }
 
 function lanternRecipients() {
-  const pinned = new Set(currentOwnSlots().map((slot) => slot.servant));
+  const pinned = new Set(allOwnSlots().map((slot) => slot.servant));
   const quest = ceQuest();
   return accountForPlan().servants.filter((row) => row.maxRank >= 10 && row.maxRank < 15 &&
     (!excludedServants.has(row.id) || pinned.has(row.id)) && personInfo.get(row.id)?.growth[14] != null &&
@@ -503,7 +552,7 @@ function renderLanternSettings() {
   const eligible = new Map(lanternRecipients().map((row) => [row.id, row]));
   const owned = new Map(accountForPlan().servants.map((row) => [row.id, row]));
   const quest = ceQuest();
-  const pinned = new Set(currentOwnSlots().map((slot) => slot.servant));
+  const pinned = new Set(allOwnSlots().map((slot) => slot.servant));
   $('add-lantern-servant').disabled = ![...eligible.keys()].some((id) => !manualLanterns.has(id));
   $('manual-lanterns').replaceChildren(...[...manualLanterns.values()].map((entry) => {
     const row = element('div', '', 'manual-lantern-row');
@@ -542,19 +591,24 @@ function renderSlots() {
   const supportPos = Number($('support').value);
   const allowedGear = (list) => new Set(list.map(({ce, level}) => `${ce.id}:${level}`));
   const ownKeys = allowedGear(anyOwnCards());
-  const supportKeys = supportPos > 0 ? allowedGear(supportCards()) : new Set();
-  const rows = [];
-  for (let i = 0; i < size; i++) {
-    const slot = locked[i];
-    const isSupport = i + 1 === supportPos;
-    const allowCrown = crownAllowed(i);
-    if (!allowCrown) { slot.grand = false; slot.rewardCe = ''; }
+  const drafts = formationDrafts();
+  const supportKeys = drafts.some(({support}) => support > 0) ? allowedGear(supportCards()) : new Set();
+  for (const draft of drafts) for (let i = 0; i < draft.size; i++) {
+    const slot = draft.locked[i];
+    const isSupport = i + 1 === draft.support;
+    if (!crownAllowed(i)) { slot.grand = false; slot.rewardCe = ''; }
     if (Boolean(slot.support) !== isSupport) { slot.ce = ''; slot.grand = false; slot.rewardCe = ''; }
     const allowed = isSupport ? supportKeys : ownKeys;
     for (const field of ['ce', 'rewardCe']) {
       if (slot[field] && !otherCEByKey.has(slot[field]) && !allowed.has(slot[field])) slot[field] = '';
     }
     slot.support = isSupport;
+  }
+  const rows = [];
+  for (let i = 0; i < size; i++) {
+    const slot = locked[i];
+    const isSupport = i + 1 === supportPos;
+    const allowCrown = crownAllowed(i);
     const row = element('div', '', `slot${isSupport ? ' support' : ''}${allowCrown ? ' crown-position' : ''}${slot.grand ? ' crowned' : ''}`);
     const position = element('span', isSupport ? '助战' : String(i + 1));
     const servant = element('button', isSupport ? '借用助战' : slot.servant ? personName(slot.servant) : '选择从者', 'slot-choice');
@@ -670,7 +724,7 @@ function acceptAccount(parsed, demo = false) {
   if (parsed.ignored.missing) details.push(`缺少点数字段 ${parsed.ignored.missing} 位`);
   $('import-status').textContent = `${demo ? '示例账号' : '已导入精确点数'} · ${details.join(' · ')}`;
   const importedIds = new Set(account.servants.map((person) => person.id));
-  for (const slot of locked) {
+  for (const {locked} of formations) for (const slot of locked) {
     if (slot.servant && !importedIds.has(slot.servant) && !manualPeople.has(slot.servant)) {
       slot.servant = null;
       slot.grand = false;
@@ -720,7 +774,12 @@ function syncSwitchSettings() {
 
 function configFromForm() {
   const base = presets.get($('quest').value);
-  const support = Number($('support').value);
+  const templates = formationDrafts().map(({locked, size, support}) => locked.slice(0, size).map((slot, i) => {
+    const isSupport = i + 1 === support;
+    const grand = slot.grand && crownAllowed(i);
+    return {support: isSupport, servant: isSupport ? null : slot.servant, ce: slot.ce || null, grand,
+      rewardCe: grand ? slot.rewardCe || null : null, allowFixed15: !isSupport && fixed15Ids.has(slot.servant)};
+  }));
   return {
     quest: {...base, grand: $('grand-mode').checked, name: base?.name ?? '自定义关卡', ap: numberIn('quest-ap'), bond: numberIn('quest-bond')},
     mode: $('mode').value, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
@@ -732,16 +791,15 @@ function configFromForm() {
     onlyCnSupport: $('region').value === 'CN', grandMax: $('grand-mode').checked ? numberIn('grand-max') ?? 0 : 0,
     exact: $('exact').checked, switchExtraRuns: $('fewer-switches').checked ? numberIn('switch-extra-runs') : null,
     supplementedCEs: [...supplementedCEs], excludedServants: [...excludedServants],
-    declaredCEs: currentOwnSlots().flatMap((slot) => [slot.ce, slot.rewardCe].filter(Boolean)),
-    slots: locked.slice(0, Number($('size').value)).map((slot, i) => ({support: i + 1 === support,
-      servant: i + 1 === support ? null : slot.servant, ce: slot.ce || null, grand: slot.grand,
-      rewardCe: slot.rewardCe || null, allowFixed15: i + 1 !== support && fixed15Ids.has(slot.servant)})),
+    declaredCEs: templates.flatMap((slots) => slots.flatMap((slot) => slot.support ? [] : [slot.ce, slot.rewardCe].filter(Boolean))),
+    slots: templates[activeFormation],
+    formations: templates,
   };
 }
 
 function accountForPlan() {
   const servants = new Map((account?.servants ?? []).map((person) => [person.id, person]));
-  for (const slot of currentOwnSlots()) {
+  for (const slot of allOwnSlots()) {
     if (!servants.has(slot.servant) && manualPeople.has(slot.servant)) servants.set(slot.servant, manualPeople.get(slot.servant));
   }
   return {servants: [...servants.values()], inventory: account?.inventory ?? []};
@@ -897,6 +955,7 @@ function renderSelectedPlan(result) {
     detail.open = i < 3;
     const range = !step.runs ? '参考编成' : start === runs ? `第 ${fmt(start)} 局` : `第 ${fmt(start)}–${fmt(runs)} 局`;
     const label = element('summary', step.runs ? `${range}（共 ${fmt(step.runs)} 局）` : range);
+    if (resultConfig.formations?.length > 1) label.append(element('span', `编队 ${step.formationIndex + 1}`));
     const credited = step.gains.reduce((n, [, gain]) => n + gain, 0);
     label.append(element('span', step.fillOnly ? `COST ${step.cost} · 每局理论羁绊 ${fmt(step.rawBond)} 点`
       : `COST ${step.cost} · ${fmt(credited)} 点${step.tea ? ' · 茶壶' : ''}`));
@@ -908,7 +967,7 @@ function renderSelectedPlan(result) {
     const body = element('tbody');
     const gains = new Map(step.gains);
     step.members.forEach((id, pos) => {
-      const isSupport = resultConfig.slots[pos].support;
+      const isSupport = step.supportIndex === pos;
       if (id == null && !isSupport) return;
       const row = element('tr');
       const cards = step.cards[pos].flatMap((ce, index) => {
@@ -955,18 +1014,18 @@ function saveCsv() {
     const safe = /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
     return `"${safe.replaceAll('"', '""')}"`;
   };
-  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15']];
+  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队']];
   let end = 0;
   for (const step of result.steps) {
     const start = end + 1;
     end += step.runs;
     const gains = new Map(step.gains);
     step.members.forEach((id, i) => {
-      const isSupport = resultConfig.slots[i].support;
+      const isSupport = step.supportIndex === i;
       if (id == null && !isSupport) return;
       rows.push([step.runs ? start : '', step.runs ? end : '', i + 1, isSupport ? '助战' : personName(id), ...step.cards[i].map((ce) =>
         ce ? `${ce.name}${variantText(ce.level)}` : ''), gains.get(id) ?? 0, step.tea ? '使用' : '',
-        step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '']);
+        step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '', `编队 ${step.formationIndex + 1}`]);
     });
   }
   const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
@@ -1004,6 +1063,13 @@ $('team-tab').addEventListener('click', () => showPlannerTab(false, true));
 $('results-tab').addEventListener('click', () => showPlannerTab(true, true));
 $('mode').addEventListener('change', syncMode);
 $('fewer-switches').addEventListener('change', syncSwitchSettings);
+$('formation-select').addEventListener('change', () => {
+  formations = formationDrafts();
+  showFormation(Number($('formation-select').value));
+  savePlannerCache();
+});
+$('formation-copy').addEventListener('click', () => editFormation('copy'));
+$('formation-remove').addEventListener('click', () => editFormation('remove'));
 $('size').addEventListener('change', () => { refreshSupport(availableSupport(presets.get($('quest').value))); updateRunButton(); clearResult(); savePlannerCache(); });
 $('support').addEventListener('change', updateSlot);
 $('region').addEventListener('change', updateSlot);
@@ -1018,7 +1084,7 @@ $('add-lantern-servant').addEventListener('click', pickLanternServant);
 $('filter-query').addEventListener('input', () => { renderExclusions(); savePlannerCache(); });
 $('planner').addEventListener('submit', calculate);
 $('planner').addEventListener('input', (event) => {
-  if (event.target.id === 'filter-query') return;
+  if (event.target.id === 'filter-query' || event.target.id === 'formation-select') return;
   if (worker) { cancelWork(); $('working').textContent = '设置已变更，请重新计算。'; }
   clearResult();
   savePlannerCache();

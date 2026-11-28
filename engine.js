@@ -167,20 +167,36 @@ function createBondEngine() {
     const maxRuns = Math.min(hardRunLimit, mode === 'runs' ? (runLimit ?? Infinity) : Infinity);
     const lockedIds = new Set();
     const fixed15Ids = new Set();
-    const slots = config.slots.map((slot, index) => ({...slot, index}));
-    if (slots.length < 1 || slots.length > 6 || slots.filter((s) => s.support).length > 1) throw new Error('请检查队伍位置。');
-    const lockedGrandCount = slots.filter((slot) => slot.grand && !slot.support).length;
     const grandMax = config.grandMax ?? 0;
-    if (!valid(grandMax) || grandMax > 5 || lockedGrandCount > grandMax) throw new Error('锁定冠位人数超过自有冠位上限。');
-    for (const slot of slots) {
-      if (slot.grand && !grandAllowed({quest}, slot.index)) throw new Error(`第 ${slot.index + 1} 位不支持冠位编成。`);
-      if (slot.grand && !slot.support && !slot.servant) throw new Error(`请先为第 ${slot.index + 1} 位锁定冠位从者。`);
-      if (slot.rewardCe && !slot.grand) throw new Error(`请先为第 ${slot.index + 1} 位开启冠位。`);
-      if (slot.support || !slot.servant) continue;
-      if (lockedIds.has(slot.servant)) throw new Error('锁定从者不能重复。');
-      lockedIds.add(slot.servant);
-      if (slot.allowFixed15) fixed15Ids.add(slot.servant);
-    }
+    const formations = config.formations ?? [config.slots];
+    if (!Array.isArray(formations) || !formations.length) throw new Error('至少需要一套编队。');
+    const formationError = (index, message) => new Error(formations.length > 1 ? `编队 ${index + 1}：${message}` : message);
+    const templates = formations.map((formation, formationIndex) => {
+      if (!Array.isArray(formation)) throw formationError(formationIndex, '请检查队伍位置。');
+      const slots = formation.map((slot, index) => ({...slot, index, servant: slot.support ? null : slot.servant}));
+      const locked = new Set();
+      const support = slots.filter((slot) => slot.support);
+      const error = (message) => formationError(formationIndex, message);
+      if (slots.length < 1 || slots.length > 6 || support.length > 1) throw error('请检查队伍位置。');
+      if (quest.fixedSupport && quest.supportPosition > 0 && support[0]?.index !== quest.supportPosition - 1) {
+        throw error(`该关卡的助战位置是第 ${quest.supportPosition} 位。`);
+      }
+      if (quest.supportPosition < 0 && support.length) throw error('该关卡禁止配置助战。');
+      const lockedGrandCount = slots.filter((slot) => slot.grand && !slot.support).length;
+      if (!valid(grandMax) || grandMax > 5 || lockedGrandCount > grandMax) throw error('锁定冠位人数超过自有冠位上限。');
+      for (const slot of slots) {
+        if (slot.grand && !grandAllowed({quest}, slot.index)) throw error(`第 ${slot.index + 1} 位不支持冠位编成。`);
+        if (slot.grand && !slot.support && !slot.servant) throw error(`请先为第 ${slot.index + 1} 位锁定冠位从者。`);
+        if (slot.rewardCe && !slot.grand) throw error(`请先为第 ${slot.index + 1} 位开启冠位。`);
+        if (!slot.servant) continue;
+        if (locked.has(slot.servant)) throw error('锁定从者不能重复。');
+        locked.add(slot.servant);
+        lockedIds.add(slot.servant);
+        if (slot.allowFixed15) fixed15Ids.add(slot.servant);
+      }
+      return {formationIndex, slots, locked, lockedGrandCount, ownSlots: slots.length - support.length,
+        supportIndex: support[0]?.index ?? -1, supportFront: support.length > 0 && support[0].index < 3};
+    });
     const excludedServants = new Set(config.excludedServants);
     const catalogPeople = new Map(catalog.servants.map((p) => [p.id, p]));
     const people = [];
@@ -190,10 +206,6 @@ function createBondEngine() {
       if (!['individuality', 'activeGrandBoard', 'fixedSupportPosition', 'none'].includes(restriction.type)) unsupported.push(restriction.type);
     }
     if (quest.summaryOnly) unsupported.push('关卡仅有基础资料');
-    if (quest.fixedSupport && quest.supportPosition > 0 && !slots.some((slot) => slot.support && slot.index + 1 === quest.supportPosition)) {
-      throw new Error(`该关卡的助战位置是第 ${quest.supportPosition} 位。`);
-    }
-    if (quest.supportPosition < 0 && slots.some((slot) => slot.support)) throw new Error('该关卡禁止配置助战。');
     for (const row of account.servants) {
       const base = catalogPeople.get(row.id);
       if (!base) continue;
@@ -202,7 +214,8 @@ function createBondEngine() {
       const variant = base.variants[row.ascension] ?? base.variants[4] ?? base.variants[0];
       const traits = deploymentTraits(base, row.ascension, quest);
       if (!canDeploy(quest, base, row.ascension, traits)) {
-        if (locked) throw new Error(`${base.name} 不符合该关卡的${quest.classLabel ? `编成限制（限 ${quest.classLabel}）` : '编成限制'}。`);
+        if (locked) throw formationError(templates.findIndex((template) => template.locked.has(row.id)),
+          `${base.name} 不符合该关卡的${quest.classLabel ? `编成限制（限 ${quest.classLabel}）` : '编成限制'}。`);
         continue;
       }
       const goal = threshold(base, level);
@@ -223,7 +236,6 @@ function createBondEngine() {
         gap: Math.max(0, (goal ?? 0) - row.points), room: Math.max(0, requestedCap - row.points)});
     }
     const personById = new Map(people.map((p, i) => [p.id, i]));
-    for (const slot of slots) if (slot.servant && !personById.has(slot.servant)) throw new Error('锁定从者当前不可上阵。');
 
     const owned = new Set(account.inventory.flatMap((item) => item.levels.map((level) => ceKey({...item, level}))));
     for (const key of config.supplementedCEs ?? []) owned.add(key);
@@ -245,37 +257,45 @@ function createBondEngine() {
     }
     const ownMap = new Map(ownItems.map((i) => [ceKey(i), i]));
     const supportMap = new Map(supportItems.map((i) => [ceKey(i), i]));
-    let fixedCost = 0;
-    const fixedIds = new Set();
-    const fixedSupportIds = new Set();
-    for (const slot of slots) {
-      if (slot.servant) fixedCost += people[personById.get(slot.servant)].cost;
-      for (const [field, key, reward] of [['lock', slot.ce, false], ['rewardLock', slot.rewardCe, true]]) {
-        if (!key) continue;
-        const card = otherCEByKey.get(key) ?? (slot.support ? supportMap : ownMap).get(key);
-        if (!card) throw new Error(`第 ${slot.index + 1} 位锁定的礼装不可用。`);
-        if (!card.other) {
-          const identities = slot.support ? fixedSupportIds : fixedIds;
-          if (identities.has(card.identity)) throw new Error('锁定的礼装重复，或属于同一受限系列。');
-          identities.add(card.identity);
+    const supportGroups = groupCEs(supportItems, true);
+    for (const template of templates) {
+      const {slots, locked, formationIndex} = template;
+      const error = (message) => formationError(formationIndex, message);
+      let fixedCost = 0;
+      const fixedIds = new Set();
+      const fixedSupportIds = new Set();
+      for (const slot of slots) {
+        if (slot.servant) {
+          const person = people[personById.get(slot.servant)];
+          if (!person) throw error('锁定从者当前不可上阵。');
+          fixedCost += person.cost;
         }
-        slot[field] = card;
-        if (!slot.support && !reward) fixedCost += card.cost;
+        for (const [field, key, reward] of [['lock', slot.ce, false], ['rewardLock', slot.rewardCe, true]]) {
+          if (!key) continue;
+          const card = otherCEByKey.get(key) ?? (slot.support ? supportMap : ownMap).get(key);
+          if (!card) throw error(`第 ${slot.index + 1} 位锁定的礼装不可用。`);
+          if (!card.other) {
+            const identities = slot.support ? fixedSupportIds : fixedIds;
+            if (identities.has(card.identity)) throw error('锁定的礼装重复，或属于同一受限系列。');
+            identities.add(card.identity);
+          }
+          slot[field] = card;
+          if (!slot.support && !reward) fixedCost += card.cost;
+        }
       }
+      if (fixedCost > maxCost) throw error(`锁定编成的 COST 已达到 ${fixedCost}，超过上限。`);
+      const freeItems = ownItems.filter((item) => item.isOwned && !fixedIds.has(item.identity));
+      template.ownGroups = groupCEs(freeItems, false);
+      template.freeGroups = groupCEs(freeItems, true);
+      const hasOpenSlot = slots.some((slot) => !slot.support && !slot.servant);
+      template.eligible = people.map((p) => locked.has(p.id) ||
+        hasOpenSlot && !excludedServants.has(p.id) && p.cost + fixedCost <= maxCost);
     }
-    if (fixedCost > maxCost) throw new Error(`锁定编成的 COST 已达到 ${fixedCost}，超过上限。`);
-    const freeItems = ownItems.filter((i) => i.isOwned && i.effects.length && !fixedIds.has(i.identity));
-    const ownGroups = groupCEs(freeItems, false);
-    const freeGroups = groupCEs(freeItems, true);
-    const supportGroups = groupCEs(supportItems.filter((i) => i.effects.length), true);
-    const availableSlots = slots.filter((s) => !s.support && !s.servant).length;
-    const eligible = people.map((p) => p.locked || availableSlots > 0 && p.cost + fixedCost <= maxCost);
+    const eligible = people.map((_, i) => templates.some((template) => template.eligible[i]));
     const initial = people.map((p, i) => eligible[i] ? p.room : 0);
     const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
-    const supportFront = slots.some((s) => s.support && s.index < 3);
-    const ownSlots = slots.length - slots.filter((s) => s.support).length;
-    return {config, quest, cap, maxRuns, hardRunLimit, slots, people, personById, initial, targets, eligible, lockedIds, lockedGrandCount, grandMax,
-      ownGroups, freeGroups, supportGroups, ownSlots, missingThresholds, unsupported, supportFront};
+    return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax,
+      supportGroups, missingThresholds, unsupported};
   }
 
   function contribution(effects, wearer, recipients, wearerIndex) {
@@ -304,10 +324,10 @@ function createBondEngine() {
     return team.filter((member) => member != null && activeBond15(ctx, remaining, member));
   }
 
-  function resultFor(ctx, team, rates, flats, bonus) {
+  function resultFor(ctx, team, rates, flats, bonus, supportFront = ctx.supportFront) {
     return team.map((member, i) => {
       if (member == null || ctx.quest.noBattle || ctx.quest.bond === 0) return 0;
-      const front = ctx.config.frontBonus ? (i < 3 ? 200 : 0) + (ctx.supportFront ? 40 : 0) : 0;
+      const front = ctx.config.frontBonus ? (i < 3 ? 200 : 0) + (supportFront ? 40 : 0) : 0;
       const steppedBase = Math.floor(ctx.quest.bond * (1000 + front) / 1000);
       return Math.max(0, Math.floor(steppedBase * (1000 + Math.min(ctx.cap, rates[i] + bonus)) / 1000) + flats[i]);
     });
@@ -389,13 +409,14 @@ function createBondEngine() {
       }
     });
     return {members: team, equipped, grand: gear.filter((slot) => slot.reward).map((slot) => slot.i),
+      formationIndex: ctx.formationIndex, supportIndex: ctx.supportIndex, supportFront: ctx.supportFront,
       cost: state.cost, rates: state.rates, flats: state.flats, automaticGear,
       filledServants: team.filter((member) => member != null).length, filledCEs: cards.filter(Boolean).length};
   }
 
   function scoreTeam(ctx, team, remaining) {
     const bond15 = bond15Members(ctx, team.members, remaining);
-    return {...team, bond15, raw: resultFor(ctx, team.members, team.rates, team.flats, bond15.length * bond15Rate)};
+    return {...team, bond15, raw: resultFor(ctx, team.members, team.rates, team.flats, bond15.length * bond15Rate, team.supportFront)};
   }
 
   function optimizeGear(ctx, team, grand, remaining, scoreRoom, multiplier, fillOnly) {
@@ -439,10 +460,11 @@ function createBondEngine() {
   }
 
   function teamTemplates(ctx, remaining, scoreRoom, fillOnly) {
-    const pool = ctx.people.map((person, i) => ({person, i}))
-      .filter(({person, i}) => !person.locked && ctx.eligible[i]);
     const fixed = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
+    if (!open.length) return [fixed];
+    const pool = ctx.people.map((person, i) => ({person, i}))
+      .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i]);
     const fixedCost = sum(ctx.slots.map((s, i) => (fixed[i] == null ? 0 : ctx.people[fixed[i]].cost) + (s.support ? 0 : s.lock?.cost ?? 0)));
     const estimates = new Map(pool.map(({person, i}) => {
       const targeted = [...ctx.ownGroups, ...ctx.supportGroups].map((g) => sum(g.effects.map((e) =>
@@ -495,26 +517,29 @@ function createBondEngine() {
     let best = null;
     let bestScore = 0;
     let bestExtra = 0;
-    for (const team of teamTemplates(ctx, remaining, scoreRoom, fillOnly)) {
-      const grand = new Set(ctx.slots.filter((slot) => slot.grand).map((slot) => slot.index));
-      let grandCount = ctx.lockedGrandCount;
-      for (const [i, slot] of ctx.slots.entries()) {
-        if (slot.grand || slot.support || slot.servant || !grandAllowed(ctx, i)) continue;
-        const member = team[i];
-        if (member != null && ctx.people[member].grand && grandCount < ctx.grandMax) {
-          grand.add(i);
-          grandCount++;
+    for (const template of ctx.templates) {
+      const local = {...ctx, ...template};
+      for (const team of teamTemplates(local, remaining, scoreRoom, fillOnly)) {
+        const grand = new Set(local.slots.filter((slot) => slot.grand).map((slot) => slot.index));
+        let grandCount = local.lockedGrandCount;
+        for (const [i, slot] of local.slots.entries()) {
+          if (slot.grand || slot.support || slot.servant || !grandAllowed(local, i)) continue;
+          const member = team[i];
+          if (member != null && ctx.people[member].grand && grandCount < ctx.grandMax) {
+            grand.add(i);
+            grandCount++;
+          }
         }
-      }
-      const candidate = optimizeGear(ctx, team, grand, remaining, scoreRoom, multiplier, fillOnly);
-      if (!candidate) continue;
-      const score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
-      const extra = fillOnly ? 0 : credits(team, candidate.raw, remaining, multiplier);
-      if (!best || score > bestScore || score === bestScore && (extra > bestExtra ||
-          extra === bestExtra && (sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0)) {
-        best = candidate;
-        bestScore = score;
-        bestExtra = extra;
+        const candidate = optimizeGear(local, team, grand, remaining, scoreRoom, multiplier, fillOnly);
+        if (!candidate) continue;
+        const score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
+        const extra = fillOnly ? 0 : credits(team, candidate.raw, remaining, multiplier);
+        if (!best || score > bestScore || score === bestScore && (extra > bestExtra ||
+            extra === bestExtra && (sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0)) {
+          best = candidate;
+          bestScore = score;
+          bestExtra = extra;
+        }
       }
     }
     return best;
@@ -543,7 +568,7 @@ function createBondEngine() {
     for (const gear of [...team.automaticGear].sort((a, b) => b.cost - a.cost)) {
       const nextRates = rates.map((value, i) => value - gear.vector[i][0]);
       const nextFlats = flats.map((value, i) => value - gear.vector[i][1]);
-      const without = resultFor(ctx, team.members, nextRates, nextFlats, bonus);
+      const without = resultFor(ctx, team.members, nextRates, nextFlats, bonus, team.supportFront);
       if (!without.every((raw, i) => raw === team.raw[i])) continue;
       cards[gear.i][gear.position] = null;
       rates = nextRates;
@@ -566,6 +591,7 @@ function createBondEngine() {
       if (previous < bond15Gap && current >= bond15Gap) reached15.push(id);
     }
     return {runs, tea, ...equipment, gains: played.gains, grand: team.grand, reached, reached15, rawBond: sum(team.raw),
+      formationIndex: team.formationIndex, supportIndex: team.supportIndex,
       bond15: team.bond15.map((i) => ctx.people[i].id),
       members: team.members.map((i) => i == null ? null : ctx.people[i].id)};
   }
@@ -622,7 +648,10 @@ function createBondEngine() {
   }
 
   function formationKey(row) {
-    return JSON.stringify([row.members, row.grand, row.cards.map((slot) => slot.map((ce) => ce ? [ce.id, ce.level] : null))]);
+    const members = [...row.members];
+    while (members.length && members.at(-1) == null && members.length - 1 !== row.supportIndex) members.pop();
+    return JSON.stringify([members, row.supportIndex, row.grand,
+      row.cards.slice(0, members.length).map((slot) => slot.map((ce) => ce ? [ce.id, ce.level] : null))]);
   }
 
   function countSwitches(steps) {
@@ -642,6 +671,7 @@ function createBondEngine() {
   }
 
   function loadSavedFormation(ctx, row) {
+    ctx = {...ctx, ...ctx.templates[row.formationIndex]};
     const members = row.members.map((id) => ctx.personById.get(id) ?? null);
     const {gear, base, cost} = buildLoadout(ctx, members, new Set(row.grand));
     let state = {cost, rates: base.map(([rate]) => rate), flats: base.map(([, flat]) => flat), choices: []};
@@ -750,7 +780,7 @@ function createBondEngine() {
     for (const row of baseline.steps) {
       if (!row.runs) continue;
       if (Date.now() >= deadline) return;
-      const key = formationKey(row);
+      const key = `${row.formationIndex}:${formationKey(row)}`;
       if (!teams.has(key)) teams.set(key, loadSavedFormation(ctx, row));
       const team = teams.get(key);
       if (!team) return;
@@ -853,7 +883,7 @@ function createBondEngine() {
     let work = 0;
     let interrupted = false;
     const stop = () => interrupted ||= ++work > 120000 || Date.now() >= deadline;
-    const teams = enumerateTeams(ctx, stop);
+    const teams = enumerateTeams(ctx, stop, true);
     if (!teams || stop()) return null;
     const memo = new Map();
     function search(remaining, left, tea, previous) {
@@ -927,8 +957,8 @@ function createBondEngine() {
     if (exact) {
       if (exact.candidate) accept(exact.candidate);
       // Dynamic CE removal can change the displayed identity of equivalent outcomes.
-      const noAutomaticGear = ctx.ownGroups.length === 0 &&
-        (!ctx.slots.some((slot) => slot.support) || ctx.supportGroups.length === 0);
+      const noAutomaticGear = ctx.templates.every((template) => template.ownGroups.length === 0 &&
+        (template.supportIndex < 0 || ctx.supportGroups.length === 0));
       if (noAutomaticGear || search.alternative?.switches === 0) {
         search.provenSwitches = Boolean(exact.candidate);
         return search;
@@ -953,9 +983,19 @@ function createBondEngine() {
     return search;
   }
 
-  function enumerateTeams(ctx, stop) {
+  function enumerateTeams(ctx, stop, preserveFormation = false) {
+    const teams = [];
+    for (const template of ctx.templates) {
+      const candidates = enumerateTemplate({...ctx, ...template}, stop, preserveFormation);
+      if (!candidates || stop()) return null;
+      for (const candidate of candidates) teams.push(candidate);
+    }
+    return teams;
+  }
+
+  function enumerateTemplate(ctx, stop, preserveFormation) {
     const team = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
-    const roster = ctx.people.flatMap((person, i) => ctx.eligible[i] && !person.locked ? [i] : []);
+    const roster = ctx.people.flatMap((person, i) => ctx.eligible[i] && !ctx.locked.has(person.id) ? [i] : []);
     if (roster.length > 7 || ctx.slots.length > 6) return null;
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
     const used = new Set();
@@ -971,8 +1011,9 @@ function createBondEngine() {
           const candidate = concreteTeam(ctx, [...team], gear, state, cards);
           const gains = team.flatMap((member, p) => member == null ? [] :
             [`${member}:${ctx.config.frontBonus && p < 3 ? 1 : 0}:${candidate.rates[p]}:${candidate.flats[p]}`]).sort().join(';');
-          const previous = results.get(gains);
-          if (!previous || compareFill(candidate, previous) > 0) results.set(gains, candidate);
+          const key = preserveFormation ? JSON.stringify([team, candidate.grand, cards.map((card) => card && ceKey(card))]) : gains;
+          const previous = results.get(key);
+          if (!previous || compareFill(candidate, previous) > 0) results.set(key, candidate);
           return;
         }
         for (const ce of gear[i].options) {
@@ -1074,7 +1115,7 @@ function createBondEngine() {
     const result = [];
     let completedRuns = 0;
     for (const row of steps) {
-      const key = JSON.stringify([row.members, row.cards, row.grand, row.bond15, row.tea, row.fillOnly]);
+      const key = JSON.stringify([row.formationIndex, row.members, row.cards, row.grand, row.bond15, row.tea, row.fillOnly]);
       const last = result.at(-1);
       const split = feedAfter.has(completedRuns);
       completedRuns += row.runs;
@@ -1089,7 +1130,7 @@ function createBondEngine() {
     return result.map(({key, ...row}) => row);
   }
 
-  function objectiveBounds(ctx) {
+  function templateBounds(ctx) {
     const lockedGear = (isSupport) => ctx.slots.filter((s) => Boolean(s.support) === isSupport)
       .flatMap((s) => [s.lock, s.rewardLock].filter(Boolean));
     const equipped = [...ctx.ownGroups, ...ctx.freeGroups, ...lockedGear(false)];
@@ -1108,7 +1149,13 @@ function createBondEngine() {
         supportCount * custom(support, kind) + ctx.ownSlots * custom(event, kind);
       return Math.floor(frontBase * (1000 + Math.min(ctx.cap, upper('rate') + maxBond15 * bond15Rate)) / 1000) + upper('flat');
     });
-    const teamMaximum = sum([...maxima].sort((a, b) => b - a).slice(0, ctx.ownSlots));
+    return {maxima, teamMaximum: sum([...maxima].sort((a, b) => b - a).slice(0, ctx.ownSlots))};
+  }
+
+  function objectiveBounds(ctx) {
+    const bounds = ctx.templates.map((template) => templateBounds({...ctx, ...template}));
+    const maxima = ctx.people.map((_, i) => Math.max(...bounds.map((bound) => bound.maxima[i])));
+    const teamMaximum = Math.max(...bounds.map((bound) => bound.teamMaximum));
     const {teaCount, multiplier} = ctx.config;
     if (ctx.config.mode === 'runs') {
       return {upperBound: Math.min(sum(ctx.initial), teamMaximum * (ctx.maxRuns + Math.min(teaCount, ctx.maxRuns) * (multiplier - 1)))};
@@ -1301,8 +1348,11 @@ function createBondEngine() {
       const key = allocation.automatic.join(',');
       if (seen.has(key)) continue;
       seen.add(key);
-      const candidate = {...runLanternPlan(allocation, progress, best ? deadline : Infinity), ctx: allocation};
-      if (!best || compare(candidate, best) > 0) best = candidate;
+      for (const block of ctx.templates.length > 1 ? [0, 5, 20] : [0]) {
+        if (best && Date.now() >= deadline) break;
+        const candidate = {...runLanternPlan(allocation, best ? null : progress, best ? deadline : Infinity, block), ctx: allocation};
+        if (!best || compare(candidate, best) > 0) best = candidate;
+      }
     }
     const {ctx: allocated, ...result} = best;
     return {allocated, result};
@@ -1360,6 +1410,18 @@ function createBondEngine() {
       progress?.({runs: first.runs, total: first.total, segments: first.steps.length, verifying: true});
       checked = config.exact ? exact(ctx, first) : null;
       result = checked && !checked.noGoalWithinBudget ? checked : first;
+      if (!checked && ctx.templates.length > 1) {
+        const deadline = Date.now() + 1200;
+        const all = config.mode === 'all';
+        const gap = (choice) => sum(ctx.targets.map((target, i) => Math.max(0, target - gained(ctx, choice.remaining, i))));
+        for (const block of [5, 20]) {
+          const candidate = greedy(ctx, null, {block, keep: 1, deadline});
+          if (!candidate) break;
+          const better = all ? gap(result) - gap(candidate) || result.runs - candidate.runs
+            : candidate.total - result.total || result.runs - candidate.runs;
+          if (better > 0) result = candidate;
+        }
+      }
     }
     if (ctx.quest.bond > 0 && !ctx.quest.noBattle && !result.steps.length) {
       const emptyGains = {next: result.remaining, gains: []};

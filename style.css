@@ -305,6 +305,15 @@ summary span {
   margin: 2px 0 0;
 }
 
+.formation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.formation-controls select { width: auto; min-width: 8rem; }
+
 .slots {
   display: grid;
   gap: 5px;

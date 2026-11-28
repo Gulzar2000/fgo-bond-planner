@@ -97,6 +97,12 @@
         <div class="column">
           <section class="panel">
             <div class="section-top"><h2>编成</h2><span class="note">点选从者或礼装可锁定</span></div>
+            <div class="formation-controls">
+              <select id="formation-select" aria-label="当前编辑的编队"></select>
+              <button type="button" id="formation-copy">复制为新编队</button>
+              <button type="button" id="formation-remove" disabled>移除本队</button>
+            </div>
+            <p class="note">计算时可在各套编队之间轮换，未锁定的位置由计算器补齐。</p>
             <div class="grid two">
               <label>COST 上限<input id="cost" type="number" min="0" required></label>
               <label>编成位置<select id="size"></select></label>

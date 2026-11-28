@@ -65,6 +65,59 @@ test('invalid capture text reports a format error and valid unrelated JSON repor
   }
 });
 
+test('locked alternatives share progress, budget and CE copies, and can prove a mixed rotation', () => {
+  const data = catalog([person(1), person(2), person(3), person(4)], [card(9000001, [effect(100)])]);
+  const player = account([held(1, 100), held(2, 100), held(3, 78), held(4, 89)], [9000001]);
+  const formations = [3, 4].map((id) => [{servant: 1, ce: '9000001:1'}, {servant: 2}, {servant: id}]);
+  const result = plan(data, player, config({mode: 'all', level: 1, formations, apBudget: 120, switchExtraRuns: 0}));
+  assert.equal(result.proven, true);
+  assert.equal(result.switches, 1);
+  assert.equal(result.shortfalls.length, 0);
+  assert.equal(result.eligible, 4);
+  assert.equal(result.ap, 120);
+  assert.deepEqual([...result.steps].sort((a, b) => a.formationIndex - b.formationIndex).map((step) =>
+    [step.formationIndex, step.members, step.runs, step.cards[0][0].id]), [
+    [0, [1, 2, 3], 2, 9000001], [1, [1, 2, 4], 1, 9000001],
+  ]);
+  assert.equal(result.switchSearch.provenSwitches, true);
+});
+
+test('a servant pinned in one alternative remains available for automatic slots in others', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 100), held(2), held(3, 100)]);
+  const formations = [[{servant: 1}, {}, {servant: 3}], [{servant: 2}]];
+  const result = plan(data, player, config({level: 1, formations, exact: false, runLimit: 1}));
+  assert.equal(result.steps[0].formationIndex, 0);
+  assert.deepEqual(result.steps[0].members, [1, 2, 3]);
+  const excluded = plan(data, player, config({level: 1, formations, excludedServants: [2], runLimit: 1}));
+  assert.equal(excluded.steps[0].formationIndex, 1);
+});
+
+test('exact search and rendering metadata preserve each formation’s support position', () => {
+  const data = catalog([person(1)]);
+  const player = account([held(1)]);
+  const formations = [[{servant: 1}], [{servant: 1}, {support: true}]];
+  const result = plan(data, player, config({formations, frontBonus: true, quest: {bond: 100, ap: 40}, runLimit: 1}));
+  assert.equal(result.total, 124);
+  assert.equal(result.proven, true);
+  assert.equal(result.steps[0].formationIndex, 1);
+  assert.equal(result.steps[0].supportIndex, 1);
+  assert.throws(() => plan(data, player, config({formations: [formations[0], [{servant: 1}, {servant: 1}]]})),
+    /编队 2：锁定从者不能重复/);
+});
+
+test('dreamfire unlock and Bond 15 progress carry across alternative formations', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 1400, 14, 14), held(2, 0, 0, 10), held(3, 100, 1, 10)]);
+  const formations = [[{servant: 1, allowFixed15: true}, {servant: 3}], [{servant: 1}, {servant: 2}]];
+  const result = plan(data, player, config({formations, level: 2, quest: {bond: 100, ap: 40}, runLimit: 2}));
+  assert.equal(result.runs, 2);
+  assert.equal(result.lanternPlan.manualSpent, 1);
+  assert.equal(result.feeds[0].afterRun, 0);
+  assert.ok(result.steps[1].bond15.includes(1));
+  assert.equal(result.total, 325);
+});
+
 test('Chaldea Teatime uses +15% on a maxed borrowed copy and its actual lower bonuses in other variants', () => {
   require('./catalog.js');
   const teatime = globalThis.BOND_CATALOG.ces.find((ce) => ce.id === 9403520);
