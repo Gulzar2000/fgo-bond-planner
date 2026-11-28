@@ -118,6 +118,62 @@ test('dreamfire unlock and Bond 15 progress carry across alternative formations'
   assert.equal(result.total, 325);
 });
 
+test('dreamfire count shares the manual, automatic and pinned Lv.15 pools and stops at the target', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 1200, 12, 12), held(2, 1400, 14, 14), held(3, 1300, 13, 13)]);
+  const settings = config({mode: 'lanterns', lanternTarget: 3, quest: {bond: 100, ap: 40}, apBudget: 80,
+    slots: [{servant: 1}, {servant: 2}, {servant: 3, allowFixed15: true}],
+    manualLanterns: [{id: 1, maxLevel: 13}], autoLanterns: 1, switchExtraRuns: 1});
+  const result = plan(data, player, settings);
+  assert.equal(result.runs, 1);
+  assert.equal(result.lanternPlan.filled, 3);
+  assert.equal(result.lanternPlan.manualBudget, 3);
+  assert.equal(result.lanternPlan.autoBudget, 1);
+  assert.equal(result.lanternPlan.complete, true);
+  assert.equal(result.switchSearch.provenSwitches, true);
+  assert.deepEqual(result.feeds.map(({id, source, afterRun, filledAfter}) => [id, source, afterRun, filledAfter]),
+    [[1, 'manual', 0, 1], [2, 'auto', 0, 1], [3, 'manual', 0, 1]]);
+});
+
+test('a previously unlocked rank and a newly fed but unfinished rank do not count', () => {
+  const data = catalog([person(1)]);
+  const player = account([held(1, 1000, 10, 11)]);
+  const settings = config({mode: 'lanterns', lanternTarget: 1, quest: {bond: 50, ap: 40},
+    manualLanterns: [{id: 1, maxLevel: 12}], slots: [{servant: 1}]});
+  const short = plan(data, player, {...settings, apBudget: 120});
+  assert.equal(short.lanternPlan.filled, 0);
+  assert.equal(short.lanternPlan.complete, false);
+  assert.deepEqual(short.feeds, [{afterRun: 2, id: 1, level: 12, source: 'manual'}]);
+  const complete = plan(data, player, {...settings, apBudget: 240});
+  assert.equal(complete.runs, 4);
+  assert.equal(complete.lanternPlan.filled, 1);
+  assert.equal(complete.feeds[0].filledAfter, 4);
+});
+
+test('dreamfire count validates the deduplicated capacity and respects compulsory levels', () => {
+  const data = catalog([person(1)]);
+  const player = account([held(1, 1300, 13, 13)]);
+  const slots = [{servant: 1, allowFixed15: true}];
+  const settings = config({mode: 'lanterns', lanternTarget: 1, quest: {bond: 100, ap: 40},
+    formations: [slots, slots], autoLanterns: 2, manualLanterns: [{id: 1, maxLevel: 15, mustFinish: true}]});
+  assert.throws(() => plan(data, player, {...settings, lanternTarget: 3}), /最多可安排 2 个/);
+  assert.throws(() => plan(data, player, {...settings, lanternTarget: 0}), /须为正整数/);
+  const result = plan(data, player, settings);
+  assert.equal(result.runs, 2);
+  assert.equal(result.lanternPlan.filled, 2);
+  assert.equal(result.lanternPlan.complete, true);
+});
+
+test('a filled dreamfire breaks an otherwise identical result segment', () => {
+  const data = catalog([person(1, [901]), person(2)], [card(9000001, [effect(1000, 0, [901])])]);
+  const player = account([held(1, 1000, 10, 10), held(2, 1000, 10, 10)], [9000001]);
+  const result = plan(data, player, config({mode: 'lanterns', lanternTarget: 2, quest: {bond: 50, ap: 40},
+    slots: [{servant: 1, ce: '9000001:1'}, {servant: 2}], autoLanterns: 2}));
+  assert.deepEqual(result.feeds.map(({filledAfter}) => filledAfter), [1, 2]);
+  assert.deepEqual(result.steps.map(({runs}) => runs), [1, 1]);
+  assert.equal(result.switches, 0);
+});
+
 test('Chaldea Teatime uses +15% on a maxed borrowed copy and its actual lower bonuses in other variants', () => {
   require('./catalog.js');
   const teatime = globalThis.BOND_CATALOG.ces.find((ce) => ce.id === 9403520);

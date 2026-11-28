@@ -669,6 +669,7 @@ summary span {
 
 @media (min-width: 801px) {
   .metrics { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  .metrics.with-lantern-goal { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 
 @media (max-width: 800px) {

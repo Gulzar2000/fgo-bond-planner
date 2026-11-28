@@ -58,15 +58,17 @@
             <div class="grid two">
               <label>每局 AP<input id="quest-ap" type="number" min="0" required></label>
               <label>基础羁绊<input id="quest-bond" type="number" min="0" required></label>
-              <label>规划目标<select id="mode"><option value="runs">指定预算内最大化羁绊</option><option value="all">全员达到目标等级</option></select></label>
+              <label>规划目标<select id="mode"><option value="runs">指定预算内最大化羁绊</option><option value="all">全员达到目标等级</option><option value="lanterns">刷满指定数量梦火</option></select></label>
               <label id="level-label">羁绊计分上限<select id="level"></select></label>
+              <label id="lantern-target-label" hidden>目标梦火数量<input id="lantern-target" type="number" min="1" step="1" value="1" required disabled></label>
               <label id="run-label">局数上限<input id="runs" type="number" min="1" placeholder="留空则使用 AP 上限" value="100"></label>
               <label>AP 上限<input id="ap" type="number" min="1" placeholder="不限"></label>
               <label>可用茶壶数<input id="tea" type="number" min="0" value="0" required></label>
               <label>茶壶倍率<select id="multiplier"><option value="2">2 倍</option><option value="3">3 倍</option></select></label>
             </div>
-            <label class="check"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>可超过计分上限，刷到已解锁等级。需要让锁定从者超过计分上限刷到 Lv.15 时，请在对应从者的位置勾选。</small></span></label>
-            <label class="check"><input type="checkbox" id="fewer-switches"><span><strong>减少换队</strong><small>保持羁绊目标，在原方案局数加上允许的局数后，搜索换队更少的方案。</small></span></label>
+            <p class="note" id="lantern-target-note" hidden>目标数量受指定从者、自动分配和编队 Lv.15 设置限制。梦火喂下并刷满新解锁的等级后，计入目标。</p>
+            <label class="check" id="lantern-exception-label"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>可超过计分上限，刷到已解锁等级。需要让锁定从者超过计分上限刷到 Lv.15 时，请在对应从者的位置勾选。</small></span></label>
+            <label class="check"><input type="checkbox" id="fewer-switches"><span><strong>减少换队</strong><small>保持规划目标，在原方案局数加上允许的局数后，搜索换队更少的方案。</small></span></label>
             <label id="switch-extra-runs-row" hidden>允许增加的局数<input type="number" id="switch-extra-runs" min="0" step="1" value="0" required disabled></label>
           </section>
 

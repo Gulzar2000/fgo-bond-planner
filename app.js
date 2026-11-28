@@ -26,7 +26,7 @@ const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
 const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern',
   'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
-  'filter-query', 'auto-lanterns', 'auto-lanterns-finish'];
+  'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'lantern-target'];
 const libraryFields = ['library-search', 'library-type', 'library-war'];
 const phaseDefaults = new Set(['quest-ap', 'quest-bond', 'support', 'grand-mode', 'grand-max']);
 const questProfiles = new Map();
@@ -759,8 +759,15 @@ function demoAccount() {
 }
 
 function syncMode() {
-  const all = $('mode').value === 'all';
-  $('run-label').hidden = all;
+  const mode = $('mode').value;
+  const all = mode === 'all';
+  const lanterns = mode === 'lanterns';
+  $('run-label').hidden = mode !== 'runs';
+  $('level-label').hidden = lanterns;
+  $('lantern-exception-label').hidden = lanterns;
+  $('lantern-target-label').hidden = !lanterns;
+  $('lantern-target-note').hidden = !lanterns;
+  $('lantern-target').disabled = !lanterns;
   $('level-label').firstChild.textContent = all ? '全员目标等级' : '羁绊计分上限';
   syncSwitchSettings();
   clearResult();
@@ -774,6 +781,7 @@ function syncSwitchSettings() {
 
 function configFromForm() {
   const base = presets.get($('quest').value);
+  const mode = $('mode').value;
   const templates = formationDrafts().map(({locked, size, support}) => locked.slice(0, size).map((slot, i) => {
     const isSupport = i + 1 === support;
     const grand = slot.grand && crownAllowed(i);
@@ -782,9 +790,10 @@ function configFromForm() {
   }));
   return {
     quest: {...base, grand: $('grand-mode').checked, name: base?.name ?? '自定义关卡', ap: numberIn('quest-ap'), bond: numberIn('quest-bond')},
-    mode: $('mode').value, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
-    runLimit: $('mode').value === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
-    finishLanterns: $('lantern').checked,
+    mode, level: mode === 'lanterns' ? 10 : numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
+    runLimit: mode === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
+    finishLanterns: mode !== 'lanterns' && $('lantern').checked,
+    lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
     autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
     manualLanterns: [...manualLanterns.values()],
     eventBonus: $('event').checked, frontBonus: $('front').checked,
@@ -892,7 +901,8 @@ function renderSwitchComparison(baseline) {
     : search.baselineSwitches === 0 && search.provenSwitches ? '原方案已无需换队。'
     : search.provenSwitches ? '按当前模型，原方案已达到最少换队次数。'
     : '本次搜索未找到满足目标且换队更少的方案。';
-  const goal = all ? '让全员达标' : '保留原方案给每位从者的有效羁绊';
+  const goal = resultConfig.mode === 'lanterns' ? `刷满至少 ${fmt(resultConfig.lanternTarget)} 个梦火`
+    : all ? '让全员达标' : '保留原方案给每位从者的有效羁绊';
   const tradeoff = alternative && alternative.runs > baseline.runs && alternative.switches < baseline.switches
     ? `多打 ${fmt(alternative.runs - baseline.runs)} 局，少换队 ${fmt(baseline.switches - alternative.switches)} 次。` : '';
   status.textContent = `最多 ${fmt(search.ceiling)} 局，${goal}。${tradeoff}${outcome}`;
@@ -905,8 +915,12 @@ function renderResult() {
 
 function renderSelectedPlan(result) {
   const all = resultConfig.mode === 'all';
+  const lanternMode = resultConfig.mode === 'lanterns';
+  const lantern = result.lanternPlan;
   const values = [[result.runs, '计划局数'], [result.ap, '消耗 AP'], [result.total, '有效羁绊'], [result.switches, '换队次数'],
     [result.steps.reduce((n, step) => n + (step.tea ? step.runs : 0), 0), '使用茶壶']];
+  if (lanternMode) values.push([lantern.filled, `刷满梦火 / 目标 ${fmt(lantern.target)} 个`]);
+  $('metrics').classList.toggle('with-lantern-goal', lanternMode);
   $('metrics').replaceChildren(...values.map(([value, label]) => {
     const tile = element('div', '', 'metric');
     tile.append(element('strong', fmt(value)), document.createTextNode(label));
@@ -927,10 +941,12 @@ function renderSelectedPlan(result) {
   if (!result.eligible) notes.push('当前筛选和编成下没有可纳入的从者。');
   if (result.unsupported.length) notes.push(`存在未计算的关卡限制（${result.unsupported.join('、')}）。`);
   if (result.missingThresholds.length) notes.push(`${result.missingThresholds.length} 位从者缺少目标等级或解锁等级点数。`);
-  const lantern = result.lanternPlan;
   if (lantern) {
     notes.push(`梦火使用：指定 ${lantern.manualSpent}/${lantern.manualBudget}，自动 ${lantern.autoSpent}/${lantern.autoBudget}。`);
-    if (!lantern.complete) notes.push('当前方案还有必须喂完或刷满的梦火目标。');
+    if (lanternMode && lantern.filled < lantern.target) notes.push(`梦火目标还差 ${fmt(lantern.target - lantern.filled)} 个。`);
+    if (!lantern.complete && (!lanternMode || lantern.unmet.length || resultConfig.mustFinishAuto && lantern.autoSpent < lantern.autoBudget)) {
+      notes.push('当前方案还有必须喂完或刷满的梦火目标。');
+    }
   }
   $('lantern-shortfall-section').hidden = !lantern?.unmet.length;
   $('lantern-shortfalls').replaceChildren(...(lantern?.unmet ?? []).map(({id, gap}) =>
@@ -947,6 +963,11 @@ function renderSelectedPlan(result) {
     if (!feedNotes.has(feed.afterRun)) feedNotes.set(feed.afterRun, []);
     const when = feed.afterRun === 0 ? '开打前' : `第 ${fmt(feed.afterRun)} 局后`;
     feedNotes.get(feed.afterRun).push(element('p', `${when}，给${personName(feed.id)}喂 1 个梦火（解锁 Lv.${feed.level}）`, 'note stage-note lantern-feed'));
+  }
+  if (lanternMode) for (const feed of result.feeds ?? []) {
+    if (feed.filledAfter == null) continue;
+    if (!feedNotes.has(feed.filledAfter)) feedNotes.set(feed.filledAfter, []);
+    feedNotes.get(feed.filledAfter).unshift(element('p', `${personName(feed.id)}刷满 Lv.${feed.level}，完成 1 个梦火`, 'note stage-note lantern-fill'));
   }
   $('stages').replaceChildren(...(feedNotes.get(0) ?? []), ...result.steps.map((step, i) => {
     const start = runs + 1;
@@ -991,9 +1012,9 @@ function renderSelectedPlan(result) {
     if (step.bond15.length) {
       detail.append(element('p', `本段梦火的指引 +${step.bond15.length * 25}% · ${step.bond15.map(personName).join('、')}`, 'note stage-note'));
     }
-    if (step.reached.length) {
+    if (!lanternMode && step.reached.length) {
       detail.append(element('p', `本段达标 Lv.${resultConfig.level} · ${step.reached.map(personName).join('、')}`, 'note stage-note'));
-    } else if (step.runs) {
+    } else if (!lanternMode && step.runs) {
       detail.append(element('p', '本段无新增达标', 'note stage-note'));
     }
     if (step.reached15.length && resultConfig.level !== 15) {
