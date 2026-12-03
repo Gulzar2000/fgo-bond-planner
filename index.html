@@ -80,10 +80,18 @@
               <label>自动分配的梦火数量<input id="auto-lanterns" type="number" min="0" step="1" value="0" required></label>
               <label class="check"><input id="auto-lanterns-finish" type="checkbox">自动分配的梦火必须全部喂完并刷满</label>
             </div>
+            <section class="lantern-catch-up" aria-labelledby="lantern-catch-up-title">
+              <div class="section-top">
+                <h3 id="lantern-catch-up-title">梦火补刷</h3>
+                <button type="button" id="lantern-catch-up-select-all" aria-label="全选可补刷从者" disabled>全选</button>
+              </div>
+              <p class="note">勾选后，规划必须刷满该从者当前已解锁的羁绊等级。</p>
+              <div id="lantern-catch-up-list" class="check-list"></div>
+            </section>
           </section>
 
           <section class="panel" id="ce-pool">
-            <div class="section-top"><h2>自有礼装候选</h2><button type="button" id="add-ce">附加礼装</button></div>
+            <div class="section-top"><h2>附加可用礼装</h2><button type="button" id="add-ce">附加礼装</button></div>
             <p id="ce-pool-count" class="note"></p>
             <div id="supplemented-ces" class="check-list"></div>
           </section>

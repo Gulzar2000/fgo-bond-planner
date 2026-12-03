@@ -22,6 +22,7 @@ const excludedServants = new Set();
 const supplementedCEs = new Set();
 const fixed15Ids = new Set();
 const manualLanterns = new Map();
+const lanternCatchUpIds = new Set();
 const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
 const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern',
@@ -129,7 +130,7 @@ function savePlannerCache(saveQuest = true) {
       questProfiles.set(quest, {fields: readFields(questFields), formations: formationDrafts().map((draft) =>
         ({...draft, locked: draft.locked.map((slot) => ({...slot}))})), activeFormation,
         fixed15Ids: [...fixed15Ids], excludedServants: [...excludedServants], supplementedCEs: [...supplementedCEs],
-        manualLanterns: [...manualLanterns.values()]});
+        manualLanterns: [...manualLanterns.values()], lanternCatchUpIds: [...lanternCatchUpIds]});
     }
     localStorage.setItem(cacheKey, JSON.stringify({route: location.hash, quest, library: readFields(libraryFields),
       account, accountDemo, manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
@@ -165,6 +166,7 @@ function openQuestProfile(key) {
   activeFormation = 0;
   fixed15Ids.clear();
   manualLanterns.clear();
+  lanternCatchUpIds.clear();
   supplementedCEs.clear();
   excludedServants.clear();
   $('quest').value = key;
@@ -172,6 +174,7 @@ function openQuestProfile(key) {
   updateQuest();
   restoreFields(questFields, saved.fields);
   for (const id of list(saved.fixed15Ids)) if (personInfo.has(id)) fixed15Ids.add(id);
+  for (const id of list(saved.lanternCatchUpIds)) if (personInfo.has(id)) lanternCatchUpIds.add(id);
   for (const entry of list(saved.manualLanterns)) {
     if (!personInfo.has(entry?.id)) continue;
     const person = account?.servants.find(({id}) => id === entry.id) ?? manualPeople.get(entry.id);
@@ -550,7 +553,51 @@ function pickLanternServant() {
   });
 }
 
+function pendingLanterns() {
+  return (account?.servants ?? []).filter(({id, maxRank, points}) =>
+    maxRank > 10 && points < personInfo.get(id)?.growth[maxRank - 1]);
+}
+
+function deployablePendingLanterns() {
+  const quest = ceQuest();
+  return pendingLanterns().filter(({id, ascension}) => engine.canDeploy(quest, personInfo.get(id), ascension));
+}
+
+function renderLanternCatchUp() {
+  const candidates = deployablePendingLanterns();
+  const selectAll = $('lantern-catch-up-select-all');
+  const updateSelectAll = () => { selectAll.disabled = candidates.every(({id}) => lanternCatchUpIds.has(id)); };
+  const rows = candidates.map(({id, rank, maxRank, points}) => {
+    const label = element('label', '', 'check filter-row');
+    const checkbox = element('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = lanternCatchUpIds.has(id);
+    checkbox.oninput = () => {
+      if (checkbox.checked) lanternCatchUpIds.add(id);
+      else lanternCatchUpIds.delete(id);
+      updateSelectAll();
+    };
+    const name = element('span', personName(id));
+    const gap = personInfo.get(id).growth[maxRank - 1] - points;
+    name.append(element('small', `羁绊 Lv.${rank}/${maxRank} · 还差 ${fmt(gap)} 点`));
+    label.append(checkbox, name, cardPortrait(`portraits/svt-${id}.png`));
+    return label;
+  });
+  const empty = account ? '当前关卡没有可上阵且需要补刷梦火的从者。' : '导入账号后显示可补刷的从者。';
+  $('lantern-catch-up-list').replaceChildren(...(rows.length ? rows : [element('p', empty, 'note')]));
+  updateSelectAll();
+}
+
+function selectAllLanternCatchUp() {
+  for (const {id} of deployablePendingLanterns()) lanternCatchUpIds.add(id);
+  cancelWork();
+  renderLanternCatchUp();
+  clearResult();
+  savePlannerCache();
+}
+
 function renderLanternSettings() {
+  renderLanternCatchUp();
   const eligible = new Map(lanternRecipients().map((row) => [row.id, row]));
   const owned = new Map(accountForPlan().servants.map((row) => [row.id, row]));
   const quest = ceQuest();
@@ -719,7 +766,7 @@ function acceptAccount(parsed, demo = false) {
   accountDemo = demo;
   for (const id of importedCardIds()) supplementedCEs.delete(`${id}:1`);
   account.servants.sort((a, b) => personInfo.get(a.id).no - personInfo.get(b.id).no);
-  const pending = account.servants.filter((person) => person.maxRank > 10 && person.points < (personInfo.get(person.id).growth[person.maxRank - 1] ?? 0)).length;
+  const pending = pendingLanterns().length;
   const details = [`${account.servants.length} 位可用从者`, `${account.inventory.length} 种持有羁绊礼装`, `${pending} 位梦火未满`];
   if (parsed.ignored.storage) details.push(`灵基保管室 ${parsed.ignored.storage} 位未计入`);
   if (parsed.ignored.unknown) details.push(`资料未收录 ${parsed.ignored.unknown} 位`);
@@ -797,6 +844,7 @@ function configFromForm() {
     lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
     autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
     manualLanterns: [...manualLanterns.values()],
+    lanternCatchUpIds: deployablePendingLanterns().filter(({id}) => lanternCatchUpIds.has(id)).map(({id}) => id),
     eventBonus: $('event').checked, frontBonus: $('front').checked,
     onlyCnSupport: $('region').value === 'CN', grandMax: $('grand-mode').checked ? numberIn('grand-max') ?? 0 : 0,
     exact: $('exact').checked, switchExtraRuns: $('fewer-switches').checked ? numberIn('switch-extra-runs') : null,
@@ -950,8 +998,8 @@ function renderSelectedPlan(result) {
     }
   }
   $('lantern-shortfall-section').hidden = !lantern?.unmet.length;
-  $('lantern-shortfalls').replaceChildren(...(lantern?.unmet ?? []).map(({id, gap}) =>
-    element('p', `${personName(id)} · 指定上限还差 ${fmt(gap)} 点`, 'filter-row note')));
+  $('lantern-shortfalls').replaceChildren(...(lantern?.unmet ?? []).map(({id, gap, catchUpLevel, unavailable}) =>
+    element('p', `${personName(id)} · ${catchUpLevel ? `补刷至 Lv.${catchUpLevel}` : '指定上限'}还差 ${fmt(gap)} 点${unavailable ? ' · 当前编成无法上阵' : ''}`, 'filter-row note')));
   $('proof').textContent = notes.join(' ');
   $('shortfall-section').hidden = result.shortfalls.length === 0;
   $('shortfall-section').open = false;
@@ -1104,6 +1152,7 @@ $('grand-mode').addEventListener('change', () => {
 $('picker-close').addEventListener('click', () => $('card-picker').close());
 $('add-ce').addEventListener('click', addCE);
 $('add-lantern-servant').addEventListener('click', pickLanternServant);
+$('lantern-catch-up-select-all').addEventListener('click', selectAllLanternCatchUp);
 $('filter-query').addEventListener('input', () => { renderExclusions(); savePlannerCache(); });
 $('planner').addEventListener('submit', calculate);
 $('planner').addEventListener('input', (event) => {

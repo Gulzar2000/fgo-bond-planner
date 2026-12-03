@@ -150,6 +150,37 @@ test('a previously unlocked rank and a newly fed but unfinished rank do not coun
   assert.equal(complete.feeds[0].filledAfter, 4);
 });
 
+test('selected catch-up takes priority above the scoring cap and reports a budget shortfall', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 1250, 12, 13), held(2, 0), held(3, 1200, 12, 12)]);
+  const settings = config({level: 10, finishLanterns: false, slots: [{}], lanternCatchUpIds: [1, 3]});
+  const short = plan(data, player, settings);
+  assert.deepEqual(short.steps[0].gains, [[1, 20]]);
+  assert.deepEqual(short.lanternPlan.unmet, [{id: 1, gap: 30, catchUpLevel: 13}]);
+  assert.equal(short.lanternPlan.complete, false);
+  const complete = plan(data, player, {...settings, mode: 'all', slots: [{servant: 1}], switchExtraRuns: 0});
+  assert.equal(complete.runs, 5);
+  assert.equal(complete.lanternPlan.complete, true);
+  assert.deepEqual(complete.feeds, []);
+  assert.equal(complete.switchSearch.provenSwitches, true);
+});
+
+test('catch-up is required alongside newly fed dreamfire and does not count toward its quota', () => {
+  const data = catalog([person(1), person(2)]);
+  const player = account([held(1, 1250, 12, 13), held(2, 1000, 10, 10)]);
+  const settings = config({mode: 'lanterns', lanternTarget: 1, quest: {bond: 100, ap: 40}, slots: [{}],
+    manualLanterns: [{id: 2, maxLevel: 11}], lanternCatchUpIds: [1]});
+  const result = plan(data, player, settings);
+  assert.equal(result.runs, 2);
+  assert.equal(result.lanternPlan.filled, 1);
+  assert.equal(result.lanternPlan.complete, true);
+  assert.deepEqual(result.feeds.map(({id, level}) => [id, level]), [[2, 11]]);
+  const excluded = plan(data, player, {...settings, excludedServants: [1]});
+  assert.equal(excluded.lanternPlan.filled, 1);
+  assert.equal(excluded.lanternPlan.complete, false);
+  assert.deepEqual(excluded.lanternPlan.unmet, [{id: 1, gap: 50, catchUpLevel: 13, unavailable: true}]);
+});
+
 test('dreamfire count validates the deduplicated capacity and respects compulsory levels', () => {
   const data = catalog([person(1)]);
   const player = account([held(1, 1300, 13, 13)]);

@@ -198,6 +198,8 @@ function createBondEngine() {
         supportIndex: support[0]?.index ?? -1, supportFront: support.length > 0 && support[0].index < 3};
     });
     const excludedServants = new Set(config.excludedServants);
+    const catchUpIds = new Set(config.lanternCatchUpIds);
+    const catchUpGoals = new Map();
     const catalogPeople = new Map(catalog.servants.map((p) => [p.id, p]));
     const people = [];
     const missingThresholds = [];
@@ -209,6 +211,11 @@ function createBondEngine() {
     for (const row of account.servants) {
       const base = catalogPeople.get(row.id);
       if (!base) continue;
+      const unlocked = threshold(base, row.maxRank);
+      const lantern = row.maxRank > 10 && valid(unlocked) && row.points < unlocked;
+      if (lantern && catchUpIds.has(row.id)) {
+        catchUpGoals.set(row.id, {id: row.id, gap: unlocked - row.points, catchUpLevel: row.maxRank});
+      }
       const locked = lockedIds.has(row.id);
       if (!locked && excludedServants.has(row.id)) continue;
       const variant = base.variants[row.ascension] ?? base.variants[4] ?? base.variants[0];
@@ -219,9 +226,7 @@ function createBondEngine() {
         continue;
       }
       const goal = threshold(base, level);
-      const unlocked = threshold(base, row.maxRank);
       if (!valid(goal) || !valid(unlocked)) missingThresholds.push(base.name);
-      const lantern = row.maxRank > 10 && valid(unlocked) && row.points < unlocked;
       const bond15 = threshold(base, 15);
       const bond15Gap = row.rank >= 15 ? 0 : valid(bond15) ? Math.max(0, bond15 - row.points) : Infinity;
       const allowFixed15 = fixed15Ids.has(row.id);
@@ -295,7 +300,7 @@ function createBondEngine() {
     const initial = people.map((p, i) => eligible[i] ? p.room : 0);
     const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
     return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax,
-      supportGroups, missingThresholds, unsupported};
+      supportGroups, missingThresholds, unsupported, catchUpGoals};
   }
 
   function contribution(effects, wearer, recipients, wearerIndex) {
@@ -1253,12 +1258,14 @@ function createBondEngine() {
       unused--;
     }
     const quotas = manual.map((count, i) => count + automatic[i]);
+    const catchUp = ctx.people.map(({id}, i) => ctx.eligible[i] ? ctx.catchUpGoals.get(id)?.gap ?? 0 : 0);
+    for (const [i, goal] of catchUp.entries()) normalRooms[i] = Math.max(normalRooms[i], goal);
     const initial = ctx.people.map((person, i) => quotas[i] ? Math.max(normalRooms[i], threshold(person, person.maxRank + quotas[i]) - person.points) : normalRooms[i]);
     const required = ctx.people.map((person, i) => {
       const autoGoal = ctx.config.mustFinishAuto && automatic[i] ? threshold(person, person.maxRank + quotas[i]) - person.points : 0;
-      return Math.max(autoGoal, manualGoals[i]);
+      return Math.max(autoGoal, manualGoals[i], catchUp[i]);
     });
-    return {...ctx, initial, manual, automatic, quotas, required, unused, normalRooms};
+    return {...ctx, initial, manual, automatic, quotas, required, unused, normalRooms, catchUp};
   }
 
   function lanternCountGoals(ctx, strategy) {
@@ -1318,12 +1325,25 @@ function createBondEngine() {
       if (!available.some(Boolean)) break;
       // Mandatory caps get first claim on slots, while other slots can still earn bond.
       const mustProgress = available.map((n, i) => Math.min(n, Math.max(0, ctx.required[i] - gained(ctx, remaining, i))));
-      const scoreRoom = hasGoals ? available.map((n, i) => Math.min(n, needs[i]))
+      let scoreRoom = hasGoals ? available.map((n, i) => Math.min(n, needs[i]))
         : mustProgress.some(Boolean) ? mustProgress : available;
       let useTea = tea > 0 && ctx.config.multiplier > 1;
       let multiplier = useTea ? ctx.config.multiplier : 1;
       const autoEligible = ctx.countGoals ? available : null;
-      let selected = selectTeam(autoEligible ? {...ctx, autoEligible} : ctx, remaining, scoreRoom, multiplier * (block || 1));
+      const teamCtx = autoEligible ? {...ctx, autoEligible} : ctx;
+      const teamMultiplier = multiplier * (block || 1);
+      let selected;
+      if (ctx.catchUpGoals.size) {
+        const catchUpRoom = available.map((n, i) => Math.min(n, Math.max(0, ctx.catchUp[i] - gained(ctx, remaining, i))));
+        if (catchUpRoom.some(Boolean)) {
+          const team = selectTeam(teamCtx, remaining, catchUpRoom, teamMultiplier);
+          if (team && credits(team.members, team.raw, remaining, multiplier, catchUpRoom) > 0) {
+            selected = team;
+            scoreRoom = catchUpRoom;
+          }
+        }
+      }
+      selected ??= selectTeam(teamCtx, remaining, scoreRoom, teamMultiplier);
       const previousStillEligible = !autoEligible || previous?.members.every((i, pos) =>
         i == null || autoEligible[i] || ctx.templates[previous.formationIndex].slots[pos].servant);
       if (block && previous && selected && previousStillEligible) {
@@ -1379,8 +1399,13 @@ function createBondEngine() {
     }
     const unmet = ctx.required.flatMap((goal, i) => {
       const gap = Math.max(0, goal - gained(ctx, remaining, i));
-      return gap ? [{id: ctx.people[i].id, gap}] : [];
+      if (!gap) return [];
+      const id = ctx.people[i].id;
+      return [ctx.catchUp[i] === goal ? {id, gap, catchUpLevel: ctx.catchUpGoals.get(id).catchUpLevel} : {id, gap}];
     });
+    for (const [id, goal] of ctx.catchUpGoals) {
+      if (!ctx.eligible[ctx.personById.get(id)]) unmet.push({...goal, unavailable: true});
+    }
     const autoSpent = feeds.filter((feed) => feed.source === 'auto').length;
     const filled = feeds.length - feeding.size;
     const target = ctx.countGoals ? ctx.config.lanternTarget : null;
@@ -1478,7 +1503,7 @@ function createBondEngine() {
       throw new Error('自动梦火数量须为非负整数，指定从者的最高羁绊等级须为 Lv.11–15，且从者不可重复。');
     }
     let ctx = prepare(catalog, account, config);
-    const lanternMode = countMode || autoLanterns > 0 || manualLanterns.length > 0 || ctx.people.some((p) =>
+    const lanternMode = countMode || autoLanterns > 0 || manualLanterns.length > 0 || ctx.catchUpGoals.size > 0 || ctx.people.some((p) =>
       p.allowFixed15 && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15)));
     let checked = null;
     let result;
