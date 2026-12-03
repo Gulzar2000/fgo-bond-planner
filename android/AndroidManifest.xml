@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.fgobond.planner" android:versionCode="25" android:versionName="1.10.1">
+    package="io.fgobond.planner" android:versionCode="26" android:versionName="1.10.2">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <application android:label="FGO 羁绊规划器" android:icon="@drawable/app_icon"
         android:theme="@style/AppTheme" android:allowBackup="false" android:usesCleartextTraffic="false">

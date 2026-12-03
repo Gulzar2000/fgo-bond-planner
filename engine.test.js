@@ -579,6 +579,25 @@ test('a budget can be proven insufficient for the requested all-target plan', ()
   assert.equal(result.noGoalWithinBudget, true);
 });
 
+test('all-target mode swaps a capped helper for an earning servant when the goal takes the same time', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 890, 8), held(2, 1500, 15, 15), held(3, 900, 9, 11)]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({mode: 'all', level: 9, slots: [{servant: 1}, {}], exact}));
+    assert.equal(result.runs, 1);
+    assert.deepEqual(result.steps[0].members, [1, 3]);
+    assert.deepEqual(result.steps[0].gains, [[1, 10], [3, 10]]);
+  }
+  const faster = plan(data, account([held(1, 888, 8), ...player.servants.slice(1)]),
+    config({mode: 'all', level: 9, slots: [{servant: 1}, {}]}));
+  assert.equal(faster.runs, 1);
+  assert.deepEqual(faster.steps[0].members, [1, 2]);
+  const tied = plan(data, account([held(1, 881, 8), ...player.servants.slice(1)]),
+    config({mode: 'all', level: 9, slots: [{servant: 1}, {}], exact: false}));
+  assert.equal(tied.runs, 2);
+  assert.ok(tied.steps.every(({members}) => members.includes(3)));
+});
+
 test('global search can find fewer rounds than maximizing the next round alone', () => {
   const targeted = {...card(11, [effect(1000, 0, [900])]), cost: 2};
   const data = catalog([person(1, [900]), person(2)], [targeted]);

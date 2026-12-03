@@ -478,10 +478,12 @@ function createBondEngine() {
     const templates = new Map();
     const cheapest = (a, b) => a.person.cost - b.person.cost;
     const largestGap = (a, b) => scoreRoom[b.i] - scoreRoom[a.i];
-    for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const preferLarge of [false, true]) {
+    const priorities = ctx.config.mode === 'all' && !fillOnly ? ['cost', 'gap', 'earning'] : ['cost', 'gap'];
+    for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const priority of priorities) {
       const order = [...pool].sort((a, b) =>
+        (priority === 'earning' ? Number(remaining[b.i] > 0) - Number(remaining[a.i] > 0) : 0) ||
         estimates.get(b.i) / (1 + costBias * b.person.cost) - estimates.get(a.i) / (1 + costBias * a.person.cost) ||
-        (preferLarge ? largestGap(a, b) : cheapest(a, b)) || a.person.id - b.person.id);
+        (priority === 'cost' ? cheapest(a, b) : largestGap(a, b)) || a.person.id - b.person.id);
       const team = [...fixed];
       const used = new Set();
       let cost = fixedCost;
@@ -517,6 +519,8 @@ function createBondEngine() {
     let best = null;
     let bestScore = 0;
     let bestExtra = 0;
+    let bestEarning = 0;
+    const preferEarning = ctx.config.mode === 'all' && !fillOnly;
     for (const template of ctx.templates) {
       const local = {...ctx, ...template};
       for (const team of teamTemplates(local, remaining, scoreRoom, fillOnly)) {
@@ -532,13 +536,22 @@ function createBondEngine() {
         }
         const candidate = optimizeGear(local, team, grand, remaining, scoreRoom, multiplier, fillOnly);
         if (!candidate) continue;
-        const score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
+        let score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
+        if (ctx.lastTarget) {
+          const {member, tea} = ctx.lastTarget;
+          const perRun = candidate.raw[team.indexOf(member)];
+          if (!perRun) continue;
+          const unboosted = Math.ceil(scoreRoom[member] / perRun);
+          score = -Math.max(Math.ceil(unboosted / multiplier), unboosted - tea * (multiplier - 1));
+        }
         const extra = fillOnly ? 0 : credits(team, candidate.raw, remaining, multiplier);
-        if (!best || score > bestScore || score === bestScore && (extra > bestExtra ||
-            extra === bestExtra && (sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0)) {
+        const earning = preferEarning ? team.filter((member, pos) => member != null && remaining[member] > 0 && candidate.raw[pos] > 0).length : 0;
+        if (!best || (score - bestScore || earning - bestEarning || extra - bestExtra ||
+            sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0) {
           best = candidate;
           bestScore = score;
           bestExtra = extra;
+          bestEarning = earning;
         }
       }
     }
@@ -611,7 +624,9 @@ function createBondEngine() {
       let useTea = tea > 0 && ctx.config.multiplier > 1;
       let multiplier = useTea ? ctx.config.multiplier : 1;
       const horizon = policy ? Math.min(policy.block, ctx.maxRuns - runs, useTea ? tea : Infinity) : 1;
-      let team = selectTeam(ctx, remaining, room, multiplier * horizon);
+      const lastTarget = !policy && ctx.config.mode === 'all' && room.filter(Boolean).length === 1
+        ? {member: room.findIndex(Boolean), tea} : null;
+      let team = selectTeam(lastTarget ? {...ctx, lastTarget} : ctx, remaining, room, multiplier * horizon);
       if (policy && previousTeam && team) {
         const continued = scoreTeam(ctx, previousTeam, remaining);
         const rate = multiplier * horizon;
@@ -1068,7 +1083,7 @@ function createBondEngine() {
     const teams = enumerateTeams(ctx, stop);
     if (!teams || stop()) return null;
     const memo = new Map();
-    const end = (score) => ({score, choice: null, filledServants: 0, filledCEs: 0, cost: 0});
+    const end = (score) => ({score, choice: null, earning: 0, effective: 0, filledServants: 0, filledCEs: 0, cost: 0});
     function search(remaining, rounds, tea) {
       if (stop()) return null;
       if (all && !targetRoom(ctx, remaining).some(Boolean)) return end(0);
@@ -1085,11 +1100,14 @@ function createBondEngine() {
           if (!played.gains.length) continue;
           const rest = search(played.next, rounds - 1, tea - Number(useTea));
           if (!rest) return null;
-          const score = all ? rest.score + 1 : sum(played.gains.map((gain) => gain[1])) + rest.score;
-          const quality = {filledServants: team.filledServants + rest.filledServants,
+          const effective = sum(played.gains.map(([, gain]) => gain));
+          const score = all ? rest.score + 1 : effective + rest.score;
+          const quality = {earning: rest.earning + played.gains.length, effective: rest.effective + effective,
+            filledServants: team.filledServants + rest.filledServants,
             filledCEs: team.filledCEs + rest.filledCEs, cost: team.cost + rest.cost};
+          const tie = (all ? quality.earning - best.earning || quality.effective - best.effective : 0) || compareFill(quality, best);
           if ((all ? score < best.score : score > best.score) ||
-              Number.isFinite(score) && score === best.score && compareFill(quality, best) > 0) {
+              Number.isFinite(score) && score === best.score && tie > 0) {
             best = {score, choice: {team, useTea, played, rest}, ...quality};
           }
         }
