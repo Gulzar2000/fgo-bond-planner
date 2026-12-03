@@ -45,6 +45,18 @@ function element(tag, text = '', className = '') {
   return node;
 }
 
+function cardPortrait(src) {
+  const preview = element('span', '', 'card-portrait');
+  const portrait = element('img');
+  portrait.alt = '';
+  portrait.loading = 'lazy';
+  portrait.decoding = 'async';
+  portrait.addEventListener('error', () => portrait.remove(), {once: true});
+  portrait.src = src;
+  preview.append(portrait);
+  return preview;
+}
+
 function classImage(classId, className = '') {
   const info = globalThis.BOND_QUEST_CLASSES.icons[classId];
   if (!info) return null;
@@ -383,17 +395,7 @@ function chooseCard(title, automaticText, selected, initialCatalog, sources, onC
     const rows = entries.slice(0, 80).map((card) => {
       const button = element('button', '', 'picker-option');
       button.setAttribute('aria-pressed', String(card.key === selected));
-      if (card.portrait) {
-        const preview = element('span', '', 'picker-portrait');
-        const portrait = element('img');
-        portrait.alt = '';
-        portrait.loading = 'lazy';
-        portrait.decoding = 'async';
-        portrait.src = card.portrait;
-        portrait.addEventListener('error', () => portrait.remove(), {once: true});
-        preview.append(portrait);
-        button.append(preview);
-      }
+      if (card.portrait) button.append(cardPortrait(card.portrait));
       const text = element('span');
       text.append(element('strong', card.name), element('small', card.detail));
       button.append(text);
@@ -700,7 +702,7 @@ function renderExclusions() {
     });
     const text = element('span', entry.name);
     text.append(element('small', entry.detail));
-    label.append(checkbox, text);
+    label.append(checkbox, text, cardPortrait(`portraits/svt-${entry.id}.png`));
     rows.push(label);
   }
   $('exclusions').replaceChildren(...(rows.length ? rows : [element('p', '暂无匹配项目。', 'note')]));
