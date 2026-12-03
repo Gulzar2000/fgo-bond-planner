@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>FGO 羁绊规划器</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="catalog.js"></script>
@@ -67,7 +67,7 @@
               <label>茶壶倍率<select id="multiplier"><option value="2">2 倍</option><option value="3">3 倍</option></select></label>
             </div>
             <p class="note" id="lantern-target-note" hidden>自动补位的从者刷到羁绊上限后会换人。梦火目标从者可继续刷到计划等级，手动锁定的从者保留站位。刷满本次新解锁的等级后，计入梦火目标。</p>
-            <label class="check" id="lantern-exception-label"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>可超过计分上限，刷到已解锁等级。需要让锁定从者超过计分上限刷到 Lv.15 时，请在对应从者的位置勾选。</small></span></label>
+            <label class="check" id="lantern-exception-label"><input type="checkbox" id="lantern" checked><span><strong>继续刷已喂梦火的从者</strong><small>已经喂过梦火、但还没刷满的从者，可以超过设置的羁绊上限进入编队。</small></span></label>
             <label class="check"><input type="checkbox" id="fewer-switches"><span><strong>减少换队</strong><small>保持规划目标，在原方案局数加上允许的局数后，搜索换队更少的方案。</small></span></label>
             <label id="switch-extra-runs-row" hidden>允许增加的局数<input type="number" id="switch-extra-runs" min="0" step="1" value="0" required disabled></label>
           </section>
@@ -145,7 +145,14 @@
     <p id="error" class="error" role="alert" hidden></p>
     </div>
     <section class="results" id="result" hidden aria-labelledby="results-title">
-      <div class="section-top"><h2 id="results-title">轮换方案</h2><button type="button" id="export">导出 CSV</button></div>
+      <div class="section-top results-heading">
+        <h2 id="results-title">轮换方案</h2>
+        <div class="actions result-export-actions">
+          <button type="button" id="export">导出 CSV</button>
+          <button type="button" id="export-screenshot">导出截图</button>
+        </div>
+      </div>
+      <p class="note" id="export-status" role="status" hidden></p>
       <div id="plan-choice" class="plan-choice" role="group" aria-label="对照方案" hidden></div>
       <p id="switch-search-note" class="note" hidden></p>
       <div class="metrics" id="metrics"></div>

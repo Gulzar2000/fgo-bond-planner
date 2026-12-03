@@ -958,6 +958,7 @@ function renderSwitchComparison(baseline) {
 }
 
 function renderResult() {
+  $('export-status').hidden = true;
   renderSwitchComparison(result);
   renderSelectedPlan(visiblePlan());
 }
@@ -1077,6 +1078,15 @@ function renderSelectedPlan(result) {
   showPlannerTab(true, true);
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = element('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function saveCsv() {
   const result = visiblePlan();
   if (!result) return;
@@ -1104,12 +1114,90 @@ function saveCsv() {
     globalThis.AndroidPlanner.saveCsv(csv);
     return;
   }
-  const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
-  const link = element('a');
-  link.href = url;
-  link.download = '羁绊轮换.csv';
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([csv], {type: 'text/csv;charset=utf-8'}), '羁绊轮换.csv');
+}
+
+function captureResult() {
+  const snapshot = $('result').cloneNode(true);
+  snapshot.classList.add('results-snapshot');
+  snapshot.querySelectorAll('[hidden], .result-export-actions, #export-status').forEach((node) => node.remove());
+  snapshot.querySelectorAll('details').forEach((node) => { node.open = true; });
+  // SVG images cannot load external assets, and local file images cannot be read back from a canvas.
+  snapshot.querySelectorAll('img').forEach((image) => image.replaceWith(element('span', image.alt, 'snapshot-class')));
+
+  const staging = element('div');
+  staging.setAttribute('aria-hidden', 'true');
+  staging.inert = true;
+  staging.style.position = 'fixed';
+  staging.style.left = '-10000px';
+  staging.append(snapshot);
+  document.body.append(staging);
+  try {
+    const {width, height} = snapshot.getBoundingClientRect();
+    const copy = snapshot.cloneNode(true);
+    const originalElements = [snapshot, ...snapshot.querySelectorAll('*')];
+    const copiedElements = [copy, ...copy.querySelectorAll('*')];
+    const rules = new Map();
+    const properties = ['display', 'box-sizing', 'width', 'min-width', 'min-height', 'margin', 'padding',
+      'background-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-radius',
+      'color', 'font-family', 'font-size', 'font-weight', 'font-variant-numeric', 'line-height',
+      'text-align', 'white-space', 'vertical-align', 'overflow-wrap', 'border-collapse', 'list-style-type',
+      'grid-template-columns', 'gap', 'align-items', 'justify-content', 'justify-items'];
+    originalElements.forEach((node, i) => {
+      const computed = getComputedStyle(node);
+      const rule = properties.flatMap((property) => {
+        const value = computed.getPropertyValue(property);
+        return value ? [`${property}:${value}`] : [];
+      }).join(';');
+      if (!rules.has(rule)) rules.set(rule, `s${rules.size}`);
+      copiedElements[i].className = rules.get(rule);
+      copiedElements[i].removeAttribute('id');
+    });
+    const style = [...rules].map(([rule, name]) => `.${name}{${rule}}`).join('');
+    const markup = new XMLSerializer().serializeToString(copy);
+    const content = `<foreignObject width="${width}" height="${height}">
+      <div xmlns="http://www.w3.org/1999/xhtml"><style>${style}</style>${markup}</div></foreignObject>`;
+    return {content, width, height};
+  } finally {
+    staging.remove();
+  }
+}
+
+async function saveScreenshot() {
+  if (!visiblePlan()) return;
+  const button = $('export-screenshot');
+  const status = $('export-status');
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = '正在生成截图…';
+  try {
+    const {content, width, height} = captureResult();
+    // Keep long plans within typical WebView canvas dimension and memory limits.
+    const scale = Math.min(1.5, 16384 / height, Math.sqrt(16000000 / (width * height)));
+    const canvas = element('canvas');
+    canvas.width = Math.ceil(width * scale);
+    canvas.height = Math.ceil(height * scale);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${canvas.width}" height="${canvas.height}" viewBox="0 0 ${width} ${height}">${content}</svg>`;
+    const image = new Image();
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    await image.decode();
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    if (globalThis.AndroidPlanner?.saveScreenshot) {
+      const png = canvas.toDataURL('image/png');
+      if (png === 'data:,') throw new Error('Empty result image');
+      globalThis.AndroidPlanner.saveScreenshot(png.slice('data:image/png;base64,'.length));
+    } else {
+      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!png) throw new Error('Empty result image');
+      downloadBlob(png, '羁绊轮换.png');
+    }
+    status.hidden = true;
+  } catch {
+    status.hidden = false;
+    status.textContent = '无法生成截图，请重试。';
+  } finally {
+    button.disabled = false;
+  }
 }
 
 $('version').textContent = `游戏资料 ${catalog.version}`;
@@ -1163,3 +1251,4 @@ $('planner').addEventListener('input', (event) => {
 });
 $('cancel').addEventListener('click', () => { cancelWork(); $('working').textContent = '已停止计算。'; });
 $('export').addEventListener('click', saveCsv);
+$('export-screenshot').addEventListener('click', saveScreenshot);

@@ -7,6 +7,7 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Base64;
 import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -27,10 +28,11 @@ public final class PlannerActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final String HOME = "https://" + HOST + "/assets/index.html";
     private static final int OPEN_CAPTURE = 20;
-    private static final int SAVE_CSV = 21;
+    private static final int SAVE_EXPORT = 21;
     private WebView web;
     private ValueCallback<Uri[]> pendingFile;
-    private String pendingCsv;
+    private byte[] pendingExport;
+    private String pendingExportName;
 
     @Override
     public void onCreate(Bundle state) {
@@ -54,7 +56,7 @@ public final class PlannerActivity extends Activity {
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(true);
-        web.addJavascriptInterface(new CsvBridge(), "AndroidPlanner");
+        web.addJavascriptInterface(new ExportBridge(), "AndroidPlanner");
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -134,24 +136,35 @@ public final class PlannerActivity extends Activity {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
-    public final class CsvBridge {
+    public final class ExportBridge {
         @JavascriptInterface
         public void saveCsv(String csv) {
-            runOnUiThread(() -> {
-                if (csv == null || pendingCsv != null) return;
-                Intent file = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                file.setType("text/csv");
-                file.addCategory(Intent.CATEGORY_OPENABLE);
-                file.putExtra(Intent.EXTRA_TITLE, "羁绊轮换.csv");
-                pendingCsv = csv;
-                try {
-                    startActivityForResult(file, SAVE_CSV);
-                } catch (ActivityNotFoundException error) {
-                    pendingCsv = null;
-                    notifyUser("找不到可保存 CSV 的文件应用");
-                }
-            });
+            if (csv != null) saveExport(csv.getBytes(StandardCharsets.UTF_8), "text/csv", "羁绊轮换.csv");
         }
+
+        @JavascriptInterface
+        public void saveScreenshot(String png) {
+            if (png != null) saveExport(Base64.decode(png, Base64.DEFAULT), "image/png", "羁绊轮换.png");
+        }
+    }
+
+    private void saveExport(byte[] contents, String mimeType, String filename) {
+        runOnUiThread(() -> {
+            if (pendingExport != null) return;
+            Intent file = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            file.setType(mimeType);
+            file.addCategory(Intent.CATEGORY_OPENABLE);
+            file.putExtra(Intent.EXTRA_TITLE, filename);
+            pendingExport = contents;
+            pendingExportName = filename;
+            try {
+                startActivityForResult(file, SAVE_EXPORT);
+            } catch (ActivityNotFoundException error) {
+                pendingExport = null;
+                pendingExportName = null;
+                notifyUser("找不到可保存文件的应用");
+            }
+        });
     }
 
     @Override
@@ -159,14 +172,16 @@ public final class PlannerActivity extends Activity {
         super.onActivityResult(request, result, data);
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
         if (request == OPEN_CAPTURE) finishFile(uri);
-        if (request != SAVE_CSV) return;
-        String csv = pendingCsv;
-        pendingCsv = null;
-        if (uri == null || csv == null) return;
+        if (request != SAVE_EXPORT) return;
+        byte[] contents = pendingExport;
+        String filename = pendingExportName;
+        pendingExport = null;
+        pendingExportName = null;
+        if (uri == null || contents == null) return;
         try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
             if (stream == null) throw new IOException("No output stream");
-            stream.write(csv.getBytes(StandardCharsets.UTF_8));
-            notifyUser("已保存羁绊轮换 CSV");
+            stream.write(contents);
+            notifyUser("已保存 " + filename);
         } catch (IOException | SecurityException error) {
             notifyUser("无法写入所选文件");
         }

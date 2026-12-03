@@ -393,6 +393,20 @@ summary span {
   margin-top: 26px;
 }
 
+.results-heading, .result-export-actions { flex-wrap: wrap; }
+#export-status { margin-bottom: 12px; }
+
+.results-snapshot {
+  width: 960px;
+  margin: 0;
+  padding: 20px;
+  background: #eef2f4;
+}
+
+.results-snapshot .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.results-snapshot .check-list { max-height: none; overflow: visible; }
+.results-snapshot .snapshot-class { color: var(--muted); margin-inline-end: 5px; }
+
 .metrics {
   display: grid;
   grid-template-columns: repeat(4,minmax(0,1fr));
