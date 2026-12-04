@@ -150,6 +150,35 @@ test('a previously unlocked rank and a newly fed but unfinished rank do not coun
   assert.equal(complete.feeds[0].filledAfter, 4);
 });
 
+test('the dreamfire count goal can choose a longer gap that a targeted CE fills faster', () => {
+  const data = catalog([person(1), person(2, [900])], [card(11, [effect(1000, 0, [900])])]);
+  const player = account([held(1, 1000, 10), held(2, 997, 9)], [11]);
+  const result = plan(data, player, config({mode: 'lanterns', lanternTarget: 1, autoLanterns: 1,
+    quest: {bond: 25, ap: 40}, slots: [{}]}));
+  assert.equal(result.runs, 3);
+  assert.equal(result.lanternPlan.autoSpent, 1);
+  assert.equal(result.lanternPlan.filled, 1);
+  assert.deepEqual(result.feeds, [{id: 2, afterRun: 1, level: 11, source: 'auto', filledAfter: 3}]);
+});
+
+test('fixed-budget rotations explore stronger plans while completing a specified dreamfire', () => {
+  const roster = [[4, 3, 9900], [3, 3, 155], [16, 2, 552], [12, 3, 312], [7, 1, 429], [12, 1, 99], [12, 3, 172]];
+  const servants = roster.map(([cost, trait], i) => ({...person(i + 1), variants: {4: {cost, traits: [trait]}},
+    growth: Array.from({length: 16}, (_, rank) => (rank + 1) * 1000)}));
+  const ces = [500, 200, 200].map((rate, i) => ({...card(11 + i, [effect(rate, 0, [i + 1])]), cost: 12}));
+  const player = account(roster.map(([, , points], i) => held(i + 1, points, i === 0 ? 9 : 0)), [11, 12, 13]);
+  const phases = [];
+  const result = plan(catalog(servants, ces), player, config({mode: 'runs', level: 1, runLimit: 13, maxCost: 34, frontBonus: true,
+    exact: false, quest: {bond: 100, ap: 40}, slots: [{servant: 1}, {}, {}],
+    manualLanterns: [{id: 1, maxLevel: 11, mustFinish: true}]}), ({rotationSearch}) => phases.push(rotationSearch));
+  assert.ok(phases.includes('lanterns'));
+  assert.equal(result.runs, 13);
+  assert.equal(result.total, 4068);
+  assert.equal(result.lanternPlan.complete, true);
+  assert.deepEqual(result.feeds, [{id: 1, afterRun: 1, level: 11, source: 'manual'}]);
+  assert.ok(result.steps.every(({cost, members}) => cost <= 34 && members[0] === 1));
+});
+
 test('selected catch-up takes priority above the scoring cap and reports a budget shortfall', () => {
   const data = catalog([person(1), person(2), person(3)]);
   const player = account([held(1, 1250, 12, 13), held(2, 0), held(3, 1200, 12, 12)]);
@@ -730,6 +759,26 @@ test('long rotations swap cheap and expensive servants so both teams can afford 
       assert.deepEqual(step.cards.flat().filter(Boolean).map(({id}) => id), [11]);
     }
   }
+});
+
+test('redistributing static team durations covers every target in fewer runs', () => {
+  const entries = [[1924, 4, 3], [6823, 7, 3], [2919, 7, 3], [1339, 7, 1], [1704, 4, 3], [4094, 3, 3], [4584, 4, 3]];
+  const servants = entries.map(([, cost, trait], i) => ({...person(i + 1), variants: {4: {cost, traits: [trait]}},
+    growth: Array.from({length: 16}, (_, rank) => 10000 * (rank + 1))}));
+  const ces = [[500, 7], [200, 12], [400, 12]].map(([rate, cost], i) => ({...card(11 + i, [effect(rate, 0, [i + 1])]), cost}));
+  const player = account(entries.map(([gap], i) => held(i + 1, 10000 - gap)), [11, 12, 13]);
+  const settings = config({mode: 'all', level: 1, exact: false, maxCost: 30, frontBonus: true,
+    quest: {bond: 100, ap: 40}, slots: [{}, {}, {}]});
+  const stages = [];
+  const result = plan(catalog(servants, ces), player, settings, ({rotationSearch}) => stages.push(rotationSearch));
+  assert.ok(stages.includes('durations'));
+  assert.equal(result.runs, 49);
+  assert.deepEqual(result.shortfalls, []);
+  assert.equal(result.total, entries.reduce((sum, [gap]) => sum + gap, 0));
+  assert.ok(result.steps.every(({cost, tea}) => cost <= 30 && !tea));
+  const capped = plan(catalog(servants, ces), player, {...settings, apBudget: 1960});
+  assert.equal(capped.runs, 49);
+  assert.deepEqual(capped.shortfalls, []);
 });
 
 test('a single-clear phase stays at one run even when the selected budget permits more', () => {

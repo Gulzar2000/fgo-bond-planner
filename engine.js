@@ -939,10 +939,106 @@ function createBondEngine() {
     return state;
   }
 
+  function refineDurations(ctx, best, pool, deadline, report) {
+    // Each team's gains are additive when no tea or new Bond 15 bonuses can change them.
+    const teams = [...pool.values()];
+    const indices = new Map([...pool.keys()].map((key, i) => [key, i]));
+    const rates = teams.map((entry) => {
+      const team = scoreTeam(ctx, entry, ctx.initial);
+      return team.members.flatMap((member, i) => member != null && ctx.targets[member] && team.raw[i]
+        ? [[member, team.raw[i]]] : []);
+    });
+    let counts = teams.map(() => 0);
+    const order = new Set();
+    for (const row of mergeRows(best.steps)) {
+      const i = indices.get(`${row.formationIndex}:${formationKey(row)}`);
+      if (i === undefined) return best;
+      order.add(i);
+      counts[i] += row.runs;
+    }
+    for (const i of teams.keys()) order.add(i);
+
+    function balance(candidate) {
+      const gaps = [...ctx.targets];
+      rates.forEach((entries, i) => {
+        if (candidate[i]) for (const [member, rate] of entries) gaps[member] -= candidate[i] * rate;
+      });
+      return gaps;
+    }
+    function trim(candidate, gaps) {
+      for (const i of order) {
+        if (!candidate[i]) continue;
+        const removable = Math.min(candidate[i], ...rates[i].map(([member, rate]) => Math.floor(-gaps[member] / rate)));
+        if (removable <= 0) continue;
+        candidate[i] -= removable;
+        for (const [member, rate] of rates[i]) gaps[member] += removable * rate;
+      }
+    }
+    function fill(candidate, gaps, maxBlock, limit) {
+      let runs = sum(candidate);
+      while (gaps.some((gap) => gap > 0)) {
+        if (runs >= limit || Date.now() >= deadline) return false;
+        let next;
+        for (const [i, entries] of rates.entries()) {
+          const spans = new Set(entries.flatMap(([member, rate]) => gaps[member] > 0
+            ? [Math.min(maxBlock, limit - runs, Math.ceil(gaps[member] / rate))] : []));
+          for (const span of spans) {
+            const gain = sum(entries.map(([member, rate]) => Math.min(Math.max(gaps[member], 0), rate * span)));
+            const score = gain / span;
+            if (!next || score > next.score || score === next.score && gain > next.gain) next = {i, span, score, gain};
+          }
+        }
+        if (!next) return false;
+        candidate[next.i] += next.span;
+        runs += next.span;
+        for (const [member, rate] of rates[next.i]) gaps[member] -= next.span * rate;
+      }
+      return true;
+    }
+
+    const initialGaps = balance(counts);
+    const wasComplete = !initialGaps.some((gap) => gap > 0);
+    const covered = new Set(rates.flatMap((entries) => entries.map(([member]) => member)));
+    if (initialGaps.some((gap, i) => gap > 0 && !covered.has(i))) return best;
+    let feasible = wasComplete;
+    if (feasible) trim(counts, initialGaps);
+    let seed = 123456789;
+    const sample = (size) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor(seed * size / 4294967296);
+    };
+    if (!counts.some(Boolean)) return best;
+    for (let attempt = 0; attempt < 300 && Date.now() < deadline; attempt++) {
+      report();
+      const candidate = [...counts];
+      const active = counts.flatMap((n, i) => n ? [i] : []);
+      const changes = attempt % 5 === 0 ? Math.min(active.length, 2 + sample(8)) : 1 + sample(4);
+      for (let j = 0; j < changes; j++) {
+        const i = active[sample(active.length)];
+        candidate[i] = Math.max(0, candidate[i] - 1 - sample(1 + Math.ceil(candidate[i] * 0.8)));
+      }
+      const gaps = balance(candidate);
+      if (!fill(candidate, gaps, [Infinity, 4, 10, 25][attempt % 4], feasible ? sum(counts) : ctx.maxRuns)) continue;
+      trim(candidate, gaps);
+      if (!feasible || sum(candidate) < sum(counts)) {
+        counts = candidate;
+        feasible = true;
+      }
+    }
+    if (!feasible || wasComplete && sum(counts) >= best.runs) return best;
+    const schedule = [...order].flatMap((i) => counts[i] ? [{team: teams[i], runs: counts[i], tea: false}] : []);
+    const checked = replaySchedule(ctx, schedule, Date.now() + 500);
+    if (!checked || !completed(ctx, checked) || wasComplete && (checked.runs >= best.runs || checked.total < best.total)) return best;
+    const {steps, runs, total, remaining, stalled} = checked;
+    return {steps, runs, total, remaining, stalled};
+  }
+
   function searchRotations(ctx, best, compare, reachedBound, progress) {
     const start = Date.now();
-    const budget = 12000;
-    const deadline = start + budget;
+    const staticRates = ctx.config.mode === 'all' && (!ctx.config.teaCount || ctx.config.multiplier === 1) &&
+      ctx.people.every(({bond15Gap}, i) => ctx.targets[i] <= ctx.initial[i] && (bond15Gap <= 0 || bond15Gap > ctx.initial[i]));
+    const deadline = start + 12000;
+    const budget = staticRates ? 15000 : 12000;
     const teams = new Map();
     let lastUpdate = -Infinity;
     let lastPhase;
@@ -953,9 +1049,9 @@ function createBondEngine() {
       lastPhase = phase;
       progress?.({rotationSearch: phase, searchProgress: Math.min(1, (now - start) / budget), runs: choice.runs, total: choice.total});
     }
-    function remember(candidate) {
+    function remember(candidate, stopAt = deadline) {
       for (const row of mergeRows(candidate.steps)) {
-        if (Date.now() >= deadline) break;
+        if (Date.now() >= stopAt) break;
         const key = `${row.formationIndex}:${formationKey(row)}`;
         if (!teams.has(key)) {
           const team = loadSavedFormation(ctx, row);
@@ -1022,6 +1118,12 @@ function createBondEngine() {
     if (best.steps.length > 1 && Date.now() < deadline) {
       report('swaps');
       best = improveRotation(ctx, best, compare, reachedBound, deadline, (choice) => report('swaps', choice));
+    }
+    if (staticRates && best.steps.length > 1 && !reachedBound(best)) {
+      report('durations');
+      const end = Math.min(start + budget, Date.now() + 3000);
+      remember(best, end);
+      best = refineDurations(ctx, best, teams, end, () => report('durations'));
     }
     return best;
   }
@@ -1426,7 +1528,7 @@ function createBondEngine() {
       let highestRank = prioritizeBond15 ? -1 : 0;
       let lowest = Infinity;
       for (const [i, person] of ctx.people.entries()) {
-        if (personalCaps[i] != null) continue;
+        if (personalCaps[i] != null || strategy.skip === i) continue;
         const assigned = manual[i] + automatic[i];
         if (assigned >= maxAdditional[i]) continue;
         const rank = prioritizeBond15 ? person.rank : 0;
@@ -1439,7 +1541,7 @@ function createBondEngine() {
           ? nextCap - person.points : distance + (nextCap - limit) * 0.03;
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
         const priority = prioritizeBond15 ? (nextCap - person.points) / ctx.autoLanternPace[i]
-          : demand / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
+          : demand / (strategy.pace?.[i] ?? 1) / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
             / (person.maxRank + assigned === 14 ? strategy.bond15 : 1);
         if (rank > highestRank || priority < lowest) { chosen = i; highestRank = rank; lowest = priority; }
       }
@@ -1481,7 +1583,7 @@ function createBondEngine() {
         const gap = Math.max(0, threshold(person, next) - person.points - goals[i]);
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
         const priority = ctx.autoLanternPace ? gap / ctx.autoLanternPace[i]
-          : gap / affinity / (1 + (person.locked ? strategy.locked : 0)) / (next === 15 ? strategy.bond15 : 1);
+          : gap / (strategy.pace?.[i] ?? 1) / affinity / (1 + (person.locked ? strategy.locked : 0)) / (next === 15 ? strategy.bond15 : 1);
         if (priority < best) { chosen = i; best = priority; }
       }
       if (chosen < 0) break;
@@ -1491,7 +1593,7 @@ function createBondEngine() {
     return goals;
   }
 
-  function runLanternPlan(ctx, progress, deadline, block = 0) {
+  function runLanternPlan(ctx, progress, deadline, block = 0, focus, keep = 0.93, pool = []) {
     const all = ctx.config.mode === 'all';
     const hasGoals = all || Boolean(ctx.rotationGoals || ctx.countGoals);
     const remaining = [...ctx.initial];
@@ -1524,8 +1626,8 @@ function createBondEngine() {
       let useTea = tea > 0 && ctx.config.multiplier > 1;
       let multiplier = useTea ? ctx.config.multiplier : 1;
       const autoEligible = ctx.countGoals ? available : null;
-      const teamCtx = autoEligible ? {...ctx, autoEligible} : ctx;
-      const teamMultiplier = multiplier * (block || 1);
+      const teamCtx = focus || autoEligible ? {...ctx, autoEligible, teamFocus: focus} : ctx;
+      const teamMultiplier = multiplier * Math.min(block || 1, ctx.maxRuns - runs, useTea ? tea : Infinity);
       let selected;
       if (ctx.catchUpGoals.size) {
         const catchUpRoom = available.map((n, i) => Math.min(n, Math.max(0, ctx.catchUp[i] - gained(ctx, remaining, i))));
@@ -1538,13 +1640,24 @@ function createBondEngine() {
         }
       }
       selected ??= selectTeam(teamCtx, remaining, scoreRoom, teamMultiplier);
+      if (pool.length) {
+        let score = selected ? credits(selected.members, selected.raw, remaining, teamMultiplier, scoreRoom) : 0;
+        for (const team of pool) {
+          if (Date.now() >= deadline) break;
+          const candidate = scoreTeam(ctx, team, remaining);
+          const gain = credits(candidate.members, candidate.raw, remaining, teamMultiplier, scoreRoom);
+          if (gain > score) {
+            selected = candidate;
+            score = gain;
+          }
+        }
+      }
       const previousStillEligible = !autoEligible || previous?.members.every((i, pos) =>
         i == null || autoEligible[i] || ctx.templates[previous.formationIndex].slots[pos].servant);
       if (block && previous && selected && previousStillEligible) {
         const current = scoreTeam(ctx, previous, remaining);
-        const multi = multiplier * block;
-        const score = credits(current.members, current.raw, remaining, multi, scoreRoom);
-        if (score > 0 && score >= 0.93 * credits(selected.members, selected.raw, remaining, multi, scoreRoom)) selected = current;
+        const score = credits(current.members, current.raw, remaining, teamMultiplier, scoreRoom);
+        if (score > 0 && score >= keep * credits(selected.members, selected.raw, remaining, teamMultiplier, scoreRoom)) selected = current;
       }
       if (!selected || credits(selected.members, selected.raw, remaining, multiplier, scoreRoom) <= 0) { stalled = true; break; }
       const teaRoom = ctx.countGoals ? scoreRoom : available;
@@ -1624,7 +1737,7 @@ function createBondEngine() {
       for (const template of ctx.templates) strategies.push({locked: 0, bond15: 1, template});
     }
     let best = null;
-    const seen = new Set();
+    const allocations = new Map();
     const deadline = Date.now() + 12000;
     function compare(a, b) {
       if (a.lanternPlan.complete !== b.lanternPlan.complete) return Number(a.lanternPlan.complete) - Number(b.lanternPlan.complete);
@@ -1643,20 +1756,90 @@ function createBondEngine() {
       }
       return a.total - b.total || b.runs - a.runs;
     }
-    for (const strategy of strategies) {
-      if (best && Date.now() >= deadline) break;
+    function allocate(strategy, maxUnused) {
       const allocation = lanternAllocation(ctx, selected, budget, strategy);
+      if (allocation.unused > maxUnused || countMode && maxUnused !== Infinity && sum(allocation.quotas) < ctx.config.lanternTarget) return null;
       if (countMode) {
         allocation.countGoals = lanternCountGoals(allocation, strategy);
         allocation.initial = allocation.normalRooms.map((room, i) => Math.max(room, allocation.countGoals[i]));
       }
       const key = `${allocation.automatic}|${allocation.countGoals ?? ''}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (allocations.has(key)) return null;
+      allocations.set(key, allocation);
+      return allocation;
+    }
+    function tryPlan(allocation, report, stop, block, focus, keep, pool) {
+      const candidate = {...runLanternPlan(allocation, report, stop, block, focus, keep, pool), ctx: allocation};
+      if (!best || compare(candidate, best) > 0) best = candidate;
+      return candidate;
+    }
+    for (const strategy of strategies) {
+      if (best && Date.now() >= deadline) break;
+      const allocation = allocate(strategy, Infinity);
+      if (!allocation) continue;
       for (const block of countMode || ctx.templates.length > 1 ? [0, 5, 20] : [0]) {
         if (best && Date.now() >= deadline) break;
-        const candidate = {...runLanternPlan(allocation, best ? null : progress, best ? deadline : Infinity, block), ctx: allocation};
-        if (!best || compare(candidate, best) > 0) best = candidate;
+        tryPlan(allocation, best ? null : progress, best ? deadline : Infinity, block);
+      }
+    }
+    const start = Date.now();
+    const extraBudget = 12000;
+    const stop = start + extraBudget;
+    let lastUpdate = -Infinity;
+    function report() {
+      const now = Date.now();
+      if (now - lastUpdate < 125) return;
+      lastUpdate = now;
+      progress?.({rotationSearch: 'lanterns', searchProgress: Math.min(1, (now - start) / extraBudget), runs: best.runs, total: best.total});
+    }
+    const firstAllocation = allocations.values().next().value;
+    const originalAllocations = [...allocations.values()];
+    const alternate = [];
+    const teams = new Map();
+    if (budget && !ctx.autoLanternPace) {
+      report();
+      const pace = ctx.people.map((person, i) => {
+        if (Date.now() >= stop || !ctx.eligible[i] || person.maxRank < 10 || person.maxRank >= 15 || firstAllocation.manual[i]) return 1;
+        const room = ctx.people.map((_, j) => i === j ? Number.MAX_SAFE_INTEGER : 0);
+        const team = selectTeam(ctx, ctx.initial, room, 1);
+        return Math.max(1, team?.raw[team.members.indexOf(i)] ?? 0);
+      });
+      const recipients = firstAllocation.automatic.flatMap((count, i) => count ? [i] : []).slice(0, 5);
+      for (const strategy of [{locked: 0, bond15: 1, pace}, {locked: 0.25, bond15: 1, pace},
+        ...recipients.map((skip) => ({locked: 0, bond15: 1, pace, skip}))]) {
+        if (Date.now() >= stop) break;
+        const allocation = allocate(strategy, firstAllocation.unused);
+        if (allocation) alternate.push(allocation);
+      }
+    }
+    function explore(candidates, policies) {
+      for (const [block, focus, keep] of policies) for (const allocation of candidates) {
+        if (Date.now() >= stop) return;
+        report();
+        const candidate = tryPlan(allocation, report, Math.min(stop, Date.now() + 1600), block, focus, keep);
+        if (ctx.config.mode === 'runs') {
+          for (const row of candidate.steps) {
+            if (Date.now() >= stop) break;
+            const key = `${row.formationIndex}:${formationKey(row)}`;
+            if (teams.has(key)) continue;
+            const team = loadSavedFormation(ctx, row);
+            if (team) teams.set(key, team);
+          }
+        }
+      }
+    }
+    explore(alternate, [[0], [85], [5], [20]]);
+    if (ctx.config.mode === 'runs') {
+      explore(originalAllocations, [[5, null, 1], [20, null, 1], [0, 'expensive'], [12, 'gap', 1], [32, 'expensive', 0.98]]);
+    }
+    explore(originalAllocations, [[45], [85], [8, 'expensive'], [24, 'gap']]);
+    explore(alternate, [[45], [8, 'expensive'], [24, 'gap']]);
+    if (teams.size > 1) {
+      const pool = [...teams.values()];
+      for (const block of [8, 24, 0, 48]) {
+        if (Date.now() >= stop) break;
+        report();
+        tryPlan(best.ctx, report, Math.min(stop, Date.now() + 1600), block, undefined, 1, pool);
       }
     }
     const {ctx: allocated, ...result} = best;
@@ -1724,6 +1907,21 @@ function createBondEngine() {
         const gap = (choice) => sum(ctx.targets.map((target, i) => Math.max(0, target - gained(ctx, choice.remaining, i))));
         const compare = (candidate, best) => (all ? gap(best) - gap(candidate) : candidate.total - best.total) || best.runs - candidate.runs;
         if (result.steps.length) result = searchRotations(ctx, result, compare, reachedBound, progress);
+        if (all && !checked?.noGoalWithinBudget && Number.isFinite(ctx.maxRuns) && bounds.lowerBound <= ctx.maxRuns && !completed(ctx, result)) {
+          // A hard AP limit can keep greedy seeds from reaching late targets and discovering their teams.
+          const uncapped = {...ctx, maxRuns: Infinity};
+          progress?.({rotationSearch: 'budget'});
+          const seed = greedy(uncapped);
+          const candidate = searchRotations(uncapped, seed, compare, reachedBound, (update) =>
+            progress?.({...update, rotationSearch: 'budget'}));
+          const stop = Date.now() + 500;
+          const saved = savedSchedule(ctx, candidate, stop);
+          const replay = saved && replaySchedule(ctx, saved.schedule, stop);
+          if (replay && compare(replay, result) > 0) {
+            const {steps, runs, total, remaining} = replay;
+            result = {steps, runs, total, remaining, stalled: runs < ctx.maxRuns && !completed(ctx, replay)};
+          }
+        }
       }
     }
     if (ctx.quest.bond > 0 && !ctx.quest.noBattle && !result.steps.length) {

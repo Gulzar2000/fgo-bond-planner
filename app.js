@@ -984,7 +984,10 @@ function calculate(event) {
   progressBar.removeAttribute('value');
   progressBar.hidden = false;
   $('working').textContent = '正在计算编成…';
-  const rotationStages = {seeds: '正在尝试不同的起手排法…', swaps: '正在跨队调整从者和礼装…', reorder: '正在重排已有编队…'};
+  const rotationStages = {
+    seeds: '正在尝试不同的起手排法…', swaps: '正在跨队调整从者和礼装…', reorder: '正在重排已有编队…',
+    durations: '正在重新分配各队局数…', lanterns: '正在搜索包含梦火的轮换方案…', budget: '正在复核 AP 上限内的编队…',
+  };
   worker.onmessage = ({data}) => {
     if (data.progress) {
       const p = data.progress;
