@@ -366,6 +366,7 @@ summary span {
 
 .run-bar {
   align-items: center;
+  flex-wrap: wrap;
   min-height: 39px;
   font-size: 13px;
   color: var(--muted);
@@ -377,6 +378,13 @@ summary span {
 
 #run {
   min-width: 132px;
+}
+
+#search-progress {
+  width: 160px;
+  max-width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
 }
 
 .error {
@@ -674,6 +682,15 @@ summary span {
 .picker-option { text-align: left; justify-content: flex-start; white-space: normal; min-height: 42px; }
 .card-portrait { flex: 0 0 48px; width: 48px; height: 48px; overflow: hidden; border-radius: 5px; background: var(--soft); }
 .card-portrait img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.ce-priority-list { margin: 10px 0 0; padding-inline-start: 26px; }
+.ce-priority-list li { margin-top: 5px; }
+.ce-priority-list li::marker { color: var(--muted); font-size: 13px; }
+.ce-priority-card { display: flex; align-items: center; gap: 8px; padding: 5px; border: 1px solid var(--line); border-radius: 7px; }
+.ce-priority-card small { display: block; color: var(--muted); }
+.ce-priority-handle { margin-inline-start: auto; padding: 6px 9px; cursor: grab; touch-action: none; }
+.ce-priority-handle:active { cursor: grabbing; }
+.ce-priority-dragging { opacity: .5; }
+.ce-priority-target > .ce-priority-card { border-color: var(--accent); background: var(--soft); }
 .picker-option .card-portrait { margin-right: 9px; }
 .picker-option[aria-pressed=true] { border-color: var(--accent); background: #e8f4f0; }
 .picker-option small { display: block; font-weight: 400; color: var(--muted); margin-top: 3px; }

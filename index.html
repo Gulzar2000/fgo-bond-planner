@@ -101,6 +101,13 @@
             <div id="supplemented-ces" class="check-list"></div>
           </section>
 
+          <section class="panel" aria-labelledby="ce-priority-title">
+            <div class="section-top"><h2 id="ce-priority-title">礼装优先级</h2></div>
+            <p class="note" id="ce-priority-note">拖动右侧手柄调整 +5% 羁绊礼装的顺序，也可用方向键上下移动。效果和 COST 相同时，自动选装优先使用靠前的礼装。</p>
+            <p class="note" id="ce-priority-empty">暂无持有或附加的 +5% 羁绊礼装。</p>
+            <ol id="ce-priority-list" class="ce-priority-list" aria-describedby="ce-priority-note" hidden></ol>
+          </section>
+
           <details class="panel filters">
             <summary>从者排除 <span id="exclude-count"></span></summary>
             <p class="note">选中即排除自动编入。手动锁定的编成优先。</p>
@@ -144,6 +151,7 @@
         <button type="submit" class="button primary" id="run" disabled>计算轮换</button>
         <button type="button" id="cancel" hidden>停止</button>
         <span id="working" role="status"></span>
+        <progress id="search-progress" max="1" aria-label="轮换计算进度" hidden></progress>
       </div>
     </form>
 

@@ -554,6 +554,29 @@ test('equivalent CE classes retain distinct concrete owned IDs when rendered', (
   assert.equal(result.proven, true);
 });
 
+test('CE priority applies to equivalent owned and supplemented cards in both search modes', () => {
+  const data = catalog([person(1)], [card(11, [effect(50)]), card(12, [effect(50)])]);
+  const player = account([held(1)], [11]);
+  const settings = config({quest: {bond: 100, ap: 40}, slots: [{servant: 1}, {support: true}], runLimit: 1,
+    supplementedCEs: ['12:1']});
+  for (const exact of [false, true]) {
+    const baseline = plan(data, player, {...settings, exact});
+    const ranked = plan(data, player, {...settings, exact, cePriorityKeys: ['12:1', '11:1']});
+    assert.deepEqual(baseline.steps[0].cards.map((position) => position[0].id), [11, 11]);
+    assert.deepEqual(ranked.steps[0].cards.map((position) => position[0].id), [12, 11]);
+    assert.equal(ranked.total, baseline.total);
+  }
+  const locked = plan(data, player, {...settings, slots: [{servant: 1, ce: '11:1'}], cePriorityKeys: ['12:1']});
+  assert.equal(locked.steps[0].cards[0][0].id, 11);
+});
+
+test('CE priority leaves stronger gear available to the optimizer', () => {
+  const data = catalog([person(1)], [card(11, [effect(50)]), card(12, [effect(50)]), card(13, [effect(150)])]);
+  const result = plan(data, account([held(1)], [11, 12, 13]), config({quest: {bond: 100, ap: 40},
+    slots: [{servant: 1}], runLimit: 1, cePriorityKeys: ['12:1', '11:1']}));
+  assert.equal(result.steps[0].cards[0][0].id, 13);
+});
+
 test('a supplemented CE is eligible alongside owned CEs, and a slot can still be pinned', () => {
   const data = catalog([person(1, [900]), person(2)], [card(11, [effect(500, 0, [900])]), card(12, [effect(50)])]);
   const user = account([held(1), held(2)], [12]);
@@ -666,17 +689,47 @@ test('all-target mode swaps a capped helper for an earning servant when the goal
   assert.ok(tied.steps.every(({members}) => members.includes(3)));
 });
 
-test('global search can find fewer rounds than maximizing the next round alone', () => {
+test('alternate starting lineups can match the exact plan without requesting a proof', () => {
   const targeted = {...card(11, [effect(1000, 0, [900])]), cost: 2};
   const data = catalog([person(1, [900]), person(2)], [targeted]);
   const user = account([held(1, 900, 9), held(2, 920, 9)], [11]);
   const settings = config({mode: 'all', maxCost: 3,
     quest: {ap: 40, bond: 50, eventEffects: {2: [{...effect(-200), team: false}]}}});
-  const greedy = plan(data, user, {...settings, exact: false});
+  const progress = [];
+  const heuristic = plan(data, user, {...settings, exact: false}, (update) => progress.push(update));
   const optimum = plan(data, user, settings);
-  assert.equal(greedy.runs, 3);
+  assert.equal(heuristic.runs, 2);
+  assert.equal(heuristic.shortfalls.length, 0);
+  assert.ok(progress.some(({rotationSearch}) => rotationSearch === 'seeds'));
+  const fractions = progress.flatMap(({searchProgress}) => searchProgress === undefined ? [] : [searchProgress]);
+  assert.ok(fractions.every((value, i) => value >= (fractions[i - 1] ?? 0) && value <= 1));
   assert.equal(optimum.runs, 2);
   assert.equal(optimum.proven, true);
+});
+
+test('long rotations swap cheap and expensive servants so both teams can afford a bond CE', () => {
+  const servants = [3, 3, 16, 16, 16, 16, 16].map((cost, i) => ({
+    ...person(i + 1, i < 4 ? [900] : []), variants: {4: {cost, traits: i < 4 ? [900] : []}},
+    growth: Array.from({length: 16}, (_, rank) => 5500 * (rank + 1)),
+  }));
+  const data = catalog(servants, [{...card(11, [effect(100, 0, [900])]), cost: 12}]);
+  const player = account(servants.map(({id}) => id <= 4 ? held(id) : held(id, 5500, 1)), [11]);
+  const settings = config({level: 1, maxCost: 83, quest: {bond: 100, ap: 40},
+    slots: [{servant: 5}, {servant: 6}, {servant: 7}, {}, {}]});
+  for (const overrides of [{mode: 'all'}, {mode: 'all', apBudget: 4000}, {mode: 'runs', runLimit: 100}]) {
+    const result = plan(data, player, {...settings, ...overrides});
+    assert.equal(result.runs, 100);
+    assert.equal(result.total, 22000);
+    assert.deepEqual(result.shortfalls, []);
+    assert.equal(result.steps.length, 2);
+    for (const step of result.steps) {
+      assert.equal(step.runs, 50);
+      assert.equal(step.cost, 79);
+      assert.deepEqual(step.members.slice(0, 3), [5, 6, 7]);
+      assert.equal(step.members.slice(3).filter((id) => id <= 2).length, 1);
+      assert.deepEqual(step.cards.flat().filter(Boolean).map(({id}) => id), [11]);
+    }
+  }
 });
 
 test('a single-clear phase stays at one run even when the selected budget permits more', () => {

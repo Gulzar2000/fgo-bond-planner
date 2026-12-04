@@ -20,6 +20,7 @@ let activeFormation = 0;
 const manualPeople = new Map();
 const excludedServants = new Set();
 const supplementedCEs = new Set();
+let cePriorityKeys = [];
 const fixed15Ids = new Set();
 const manualLanterns = new Map();
 const lanternCatchUpIds = new Set();
@@ -133,7 +134,7 @@ function savePlannerCache(saveQuest = true) {
         manualLanterns: [...manualLanterns.values()], lanternCatchUpIds: [...lanternCatchUpIds]});
     }
     localStorage.setItem(cacheKey, JSON.stringify({route: location.hash, quest, library: readFields(libraryFields),
-      account, accountDemo, manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
+      account, accountDemo, cePriorityKeys, manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
     $('cache-warning').hidden = true;
     $('active-cache-badge').hidden = !questProfiles.has(quest);
   } catch {
@@ -144,6 +145,7 @@ function savePlannerCache(saveQuest = true) {
 const list = (value) => Array.isArray(value) ? value : [];
 
 function restorePlannerCache(saved) {
+  cePriorityKeys = [...new Set(list(saved.cePriorityKeys).filter((key) => typeof key === 'string' && isPriorityCE(key)))];
   for (const [key, profile] of Object.entries(saved.profiles ?? {})) {
     if ((key === 'custom' || /^\d+\/\d+$/.test(key)) && profile && typeof profile === 'object') questProfiles.set(key, profile);
   }
@@ -511,6 +513,89 @@ function renderCEPool() {
     row.append(element('span', cardName(key)), remove);
     return row;
   }));
+  renderCEPriority();
+}
+
+function isPriorityCE(key) {
+  const [id, level] = key.split(':').map(Number);
+  return ceInfo.get(id)?.variants[level]?.own?.some((effect) => effect.rate === 50);
+}
+
+function orderedCEPriorityKeys() {
+  const available = new Set([...importedCardKeys(), ...supplementedCEs].filter(isPriorityCE).sort());
+  const ranked = cePriorityKeys.filter((key) => available.delete(key));
+  return [...ranked, ...available];
+}
+
+function moveCEPriority(key, targetKey) {
+  const ordered = orderedCEPriorityKeys();
+  const from = ordered.indexOf(key), to = ordered.indexOf(targetKey);
+  if (from < 0 || to < 0 || from === to) return;
+  const visible = new Set(ordered);
+  const saved = new Set(cePriorityKeys);
+  const all = [...saved, ...ordered.filter((item) => !saved.has(item))];
+  ordered.splice(from, 1);
+  ordered.splice(to, 0, key);
+  // Keep the positions of cards that are absent from this quest's list.
+  let index = 0;
+  cePriorityKeys = all.map((item) => visible.has(item) ? ordered[index++] : item);
+  cancelWork();
+  clearResult();
+  renderCEPriority(key);
+  savePlannerCache(false);
+}
+
+function renderCEPriority(focusKey) {
+  const rows = $('ce-priority-list');
+  const captured = importedCardKeys();
+  const keys = orderedCEPriorityKeys();
+  rows.hidden = keys.length === 0;
+  $('ce-priority-empty').hidden = keys.length !== 0;
+  rows.replaceChildren(...keys.map((key, index) => {
+    const row = element('li');
+    row.dataset.ceKey = key;
+    const card = element('div', '', 'ce-priority-card');
+    const name = cardName(key);
+    const label = element('span', name);
+    label.append(element('small', captured.has(key) ? '账号持有' : '手动附加'));
+    const handle = element('button', '拖动', 'ce-priority-handle');
+    handle.type = 'button';
+    handle.disabled = keys.length < 2;
+    handle.setAttribute('aria-label', `调整${name}的优先级`);
+    handle.onkeydown = (event) => {
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      moveCEPriority(key, keys[index + (event.key === 'ArrowUp' ? -1 : 1)]);
+    };
+    let target = null;
+    function targetAt(event) {
+      const item = document.elementFromPoint(event.clientX, event.clientY)?.closest('li[data-ce-key]');
+      return item?.parentElement === rows && item !== row ? item : null;
+    }
+    handle.onpointerdown = (event) => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      handle.setPointerCapture(event.pointerId);
+      row.classList.add('ce-priority-dragging');
+    };
+    handle.onpointermove = (event) => {
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      target?.classList.remove('ce-priority-target');
+      target = targetAt(event);
+      target?.classList.add('ce-priority-target');
+    };
+    handle.onpointerup = (event) => {
+      if (handle.hasPointerCapture(event.pointerId)) moveCEPriority(key, targetAt(event)?.dataset.ceKey);
+    };
+    handle.onlostpointercapture = () => {
+      row.classList.remove('ce-priority-dragging');
+      target?.classList.remove('ce-priority-target');
+      target = null;
+    };
+    card.append(cardPortrait(`portraits/ce-${key.split(':')[0]}.png`), label, handle);
+    row.append(card);
+    return row;
+  }));
+  if (focusKey) rows.children[keys.indexOf(focusKey)]?.querySelector('button').focus({preventScroll: true});
 }
 
 function addCE() {
@@ -850,6 +935,7 @@ function configFromForm() {
     onlyCnSupport: $('region').value === 'CN', grandMax: $('grand-mode').checked ? numberIn('grand-max') ?? 0 : 0,
     exact: $('exact').checked, switchExtraRuns: $('fewer-switches').checked ? numberIn('switch-extra-runs') : null,
     supplementedCEs: [...supplementedCEs], excludedServants: [...excludedServants],
+    cePriorityKeys,
     declaredCEs: templates.flatMap((slots) => slots.flatMap((slot) => slot.support ? [] : [slot.ce, slot.rewardCe].filter(Boolean))),
     slots: templates[activeFormation],
     formations: templates,
@@ -869,6 +955,7 @@ function cancelWork() {
   worker.terminate();
   worker = null;
   $('cancel').hidden = true;
+  $('search-progress').hidden = true;
   updateRunButton();
 }
 
@@ -893,12 +980,20 @@ function calculate(event) {
   }
   $('run').disabled = true;
   $('cancel').hidden = false;
+  const progressBar = $('search-progress');
+  progressBar.removeAttribute('value');
+  progressBar.hidden = false;
   $('working').textContent = '正在计算编成…';
+  const rotationStages = {seeds: '正在尝试不同的起手排法…', swaps: '正在跨队调整从者和礼装…', reorder: '正在重排已有编队…'};
   worker.onmessage = ({data}) => {
     if (data.progress) {
       const p = data.progress;
-      $('working').textContent = p.reducingSwitches ? '正在搜索更少换队的方案…'
+      if (p.searchProgress == null) progressBar.removeAttribute('value');
+      else progressBar.value = p.searchProgress;
+      const status = p.reducingSwitches ? '正在搜索更少换队的方案…'
+        : p.rotationSearch ? rotationStages[p.rotationSearch]
         : p.verifying && config.exact ? '已找到方案，正在检查最优性…' : `已规划 ${fmt(p.runs)} 局…`;
+      if ($('working').textContent !== status) $('working').textContent = status;
       return;
     }
     cancelWork();

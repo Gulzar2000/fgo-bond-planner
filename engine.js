@@ -140,14 +140,15 @@ function createBondEngine() {
       e.wearer ?? [], e.target ?? [], e.groups ?? []]).map((v) => JSON.stringify(v)).sort());
   }
 
-  function groupCEs(items, freeCost) {
+  function groupCEs(items, freeCost, priorities = new Map()) {
     const groups = new Map();
     for (const item of items) {
       const key = `${freeCost ? 0 : item.cost}|${effectKey(item.effects)}`;
       if (!groups.has(key)) groups.set(key, {cost: freeCost ? 0 : item.cost, effects: item.effects, items: []});
       groups.get(key).items.push(item);
     }
-    for (const group of groups.values()) group.items.sort((a, b) => a.id - b.id || b.level - a.level);
+    const rank = (item) => priorities.get(ceKey(item)) ?? Number.MAX_SAFE_INTEGER;
+    for (const group of groups.values()) group.items.sort((a, b) => rank(a) - rank(b) || a.id - b.id || b.level - a.level);
     return [...groups.values()];
   }
 
@@ -244,6 +245,7 @@ function createBondEngine() {
 
     const owned = new Set(account.inventory.flatMap((item) => item.levels.map((level) => ceKey({...item, level}))));
     for (const key of config.supplementedCEs ?? []) owned.add(key);
+    const cePriorities = new Map((config.cePriorityKeys ?? []).map((key, i) => [key, i]));
     const declared = new Set(config.declaredCEs ?? []);
     const ownItems = [];
     const supportItems = [];
@@ -290,8 +292,8 @@ function createBondEngine() {
       }
       if (fixedCost > maxCost) throw error(`锁定编成的 COST 已达到 ${fixedCost}，超过上限。`);
       const freeItems = ownItems.filter((item) => item.isOwned && !fixedIds.has(item.identity));
-      template.ownGroups = groupCEs(freeItems, false);
-      template.freeGroups = groupCEs(freeItems, true);
+      template.ownGroups = groupCEs(freeItems, false, cePriorities);
+      template.freeGroups = groupCEs(freeItems, true, cePriorities);
       const hasOpenSlot = slots.some((slot) => !slot.support && !slot.servant);
       template.eligible = people.map((p) => locked.has(p.id) ||
         hasOpenSlot && !excludedServants.has(p.id) && p.cost + fixedCost <= maxCost);
@@ -464,6 +466,10 @@ function createBondEngine() {
     return remaining.map((room, i) => Math.min(room, Math.max(0, targets[i] - ctx.initial[i] + room)));
   }
 
+  function planningRoom(ctx, remaining) {
+    return ctx.config.mode === 'all' ? targetRoom(ctx, remaining) : remaining;
+  }
+
   function estimateBondPerRun(person, questBond, groups) {
     const base = Math.max(questBond, 1);
     const targeted = groups.map((group) => sum(group.effects.map((effect) =>
@@ -490,11 +496,13 @@ function createBondEngine() {
     const cheapest = (a, b) => a.person.cost - b.person.cost;
     const largestGap = (a, b) => scoreRoom[b.i] - scoreRoom[a.i];
     const priorities = ctx.config.mode === 'all' && !fillOnly ? ['cost', 'gap', 'earning'] : ['cost', 'gap'];
+    const preferExpensive = ctx.teamFocus === 'expensive';
     for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const priority of priorities) {
       const order = [...pool].sort((a, b) =>
         (priority === 'earning' ? Number(remaining[b.i] > 0) - Number(remaining[a.i] > 0) : 0) ||
+        (ctx.teamFocus === 'gap' && priority === 'gap' ? largestGap(a, b) : 0) ||
         estimates.get(b.i) / (1 + costBias * b.person.cost) - estimates.get(a.i) / (1 + costBias * a.person.cost) ||
-        (priority === 'cost' ? cheapest(a, b) : largestGap(a, b)) || a.person.id - b.person.id);
+        (priority === 'cost' ? cheapest(a, b) * (preferExpensive ? -1 : 1) : largestGap(a, b)) || a.person.id - b.person.id);
       const team = [...fixed];
       const used = new Set();
       let cost = fixedCost;
@@ -526,6 +534,20 @@ function createBondEngine() {
     return [...templates.values()];
   }
 
+  function automaticGrandSlots(ctx, team) {
+    const grand = new Set(ctx.slots.filter((slot) => slot.grand).map((slot) => slot.index));
+    let grandCount = ctx.lockedGrandCount;
+    for (const [i, slot] of ctx.slots.entries()) {
+      if (slot.grand || slot.support || slot.servant || !grandAllowed(ctx, i)) continue;
+      const member = team[i];
+      if (member != null && ctx.people[member].grand && grandCount < ctx.grandMax) {
+        grand.add(i);
+        grandCount++;
+      }
+    }
+    return grand;
+  }
+
   function selectTeam(ctx, remaining, scoreRoom, multiplier, fillOnly = false) {
     let best = null;
     let bestScore = 0;
@@ -535,16 +557,7 @@ function createBondEngine() {
     for (const template of ctx.templates) {
       const local = {...ctx, ...template};
       for (const team of teamTemplates(local, remaining, scoreRoom, fillOnly)) {
-        const grand = new Set(local.slots.filter((slot) => slot.grand).map((slot) => slot.index));
-        let grandCount = local.lockedGrandCount;
-        for (const [i, slot] of local.slots.entries()) {
-          if (slot.grand || slot.support || slot.servant || !grandAllowed(local, i)) continue;
-          const member = team[i];
-          if (member != null && ctx.people[member].grand && grandCount < ctx.grandMax) {
-            grand.add(i);
-            grandCount++;
-          }
-        }
+        const grand = automaticGrandSlots(local, team);
         const candidate = optimizeGear(local, team, grand, remaining, scoreRoom, multiplier, fillOnly);
         if (!candidate) continue;
         let score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
@@ -621,6 +634,7 @@ function createBondEngine() {
   }
 
   function greedy(ctx, progress, policy) {
+    const selection = policy?.focus ? {...ctx, teamFocus: policy.focus} : ctx;
     let remaining = [...ctx.initial];
     let tea = ctx.config.teaCount;
     let runs = 0;
@@ -630,14 +644,14 @@ function createBondEngine() {
     let previousTeam = null;
     while (runs < ctx.maxRuns) {
       if (policy && Date.now() >= policy.deadline) return null;
-      const room = ctx.config.mode === 'all' ? targetRoom(ctx, remaining) : remaining;
+      const room = planningRoom(ctx, remaining);
       if (!room.some(Boolean)) break;
       let useTea = tea > 0 && ctx.config.multiplier > 1;
       let multiplier = useTea ? ctx.config.multiplier : 1;
       const horizon = policy ? Math.min(policy.block, ctx.maxRuns - runs, useTea ? tea : Infinity) : 1;
       const lastTarget = !policy && ctx.config.mode === 'all' && room.filter(Boolean).length === 1
         ? {member: room.findIndex(Boolean), tea} : null;
-      let team = selectTeam(lastTarget ? {...ctx, lastTarget} : ctx, remaining, room, multiplier * horizon);
+      let team = selectTeam(lastTarget ? {...selection, lastTarget} : selection, remaining, room, multiplier * horizon);
       if (policy && previousTeam && team) {
         const continued = scoreTeam(ctx, previousTeam, remaining);
         const rate = multiplier * horizon;
@@ -719,7 +733,7 @@ function createBondEngine() {
       if (Date.now() >= deadline) return -1;
       const useTea = entry.tea && state.tea > 0;
       const multiplier = useTea ? ctx.config.multiplier : 1;
-      const room = targetRoom(ctx, state.remaining);
+      const room = planningRoom(ctx, state.remaining);
       const team = scoreTeam(ctx, entry.team, state.remaining);
       let useful = 0;
       let batch = Math.min(left, ctx.maxRuns - state.runs, useTea ? state.tea : Infinity);
@@ -765,7 +779,7 @@ function createBondEngine() {
     const tail = [];
     while (state.runs < ctx.maxRuns) {
       if (Date.now() >= deadline) return null;
-      const room = targetRoom(ctx, state.remaining);
+      const room = planningRoom(ctx, state.remaining);
       if (!room.some(Boolean)) break;
       const tea = state.tea > 0 && ctx.config.multiplier > 1;
       const multiplier = tea ? ctx.config.multiplier : 1;
@@ -815,16 +829,94 @@ function createBondEngine() {
     return {teams: [...teams.values()], schedule};
   }
 
-  function planWithBlocks(ctx, teams, switchWeight, deadline, prefix) {
-    const state = prefix ? {...prefix, steps: [...prefix.steps], remaining: [...prefix.remaining]} : newScheduleState(ctx);
-    while (state.runs < ctx.maxRuns && !completed(ctx, state)) {
+  function replaySwap(ctx, saved, state, start, replacements, deadline) {
+    const teams = [...saved.teams];
+    for (let i = start; i < saved.schedule.length && state.runs < ctx.maxRuns; i++) {
       if (Date.now() >= deadline) return null;
-      const room = targetRoom(ctx, state.remaining);
+      const entry = saved.schedule[i];
+      const members = replacements.get(i);
+      let {team} = entry;
+      if (members) {
+        const local = {...ctx, ...ctx.templates[team.formationIndex]};
+        const room = planningRoom(ctx, state.remaining);
+        const tea = entry.tea && state.tea > 0;
+        const span = Math.min(entry.runs, ctx.maxRuns - state.runs, tea ? state.tea : Infinity);
+        team = optimizeGear(local, members, automaticGrandSlots(local, members), state.remaining, room,
+          span * (tea ? ctx.config.multiplier : 1), false);
+        if (!team) return null;
+        teams.push(team);
+      }
+      if (addScheduledRuns(ctx, state, {...entry, team}, deadline) < 0) return null;
+    }
+    if (!repairSchedule(ctx, state, teams, deadline)) return null;
+    const {steps, runs, total, remaining} = state;
+    const stalled = runs < ctx.maxRuns && planningRoom(ctx, remaining).some(Boolean);
+    return {steps, runs, total, remaining, stalled};
+  }
+
+  function improveRotation(ctx, result, compare, reachedBound, deadline, report) {
+    for (let pass = 0; pass < 5 && !reachedBound(result); pass++) {
+      const saved = savedSchedule(ctx, {...result, steps: mergeRows(result.steps)}, deadline);
+      if (!saved || saved.schedule.length < 2) break;
+      const prefix = newScheduleState(ctx);
+      // Prefixes share the replayed rows and keep their own progress at each boundary.
+      const prefixes = [{...prefix, stepCount: 0}];
+      const ordered = saved.schedule.map(({team}, index) => {
+        const template = ctx.templates[team.formationIndex];
+        const open = template.slots.filter((slot) => !slot.servant && team.members[slot.index] != null);
+        return {team, index, open, template};
+      }).filter(({open}) => open.length).sort((a, b) => a.team.cost - b.team.cost);
+      let best = result;
+      // Try pairs with the greatest difference in used COST first.
+      for (let i = 0; i < ordered.length - 1; i++) {
+        for (let j = ordered.length - 1; j > i; j--) {
+          if (Date.now() >= deadline) return best;
+          report?.(best);
+          const [first, second] = ordered[i].index < ordered[j].index ? [ordered[i], ordered[j]] : [ordered[j], ordered[i]];
+          if (first.team === second.team) continue;
+          for (const a of first.open) for (const b of second.open) {
+            if (Date.now() >= deadline) return best;
+            const left = first.team.members[a.index];
+            const right = second.team.members[b.index];
+            if (first.team.members.includes(right) || second.team.members.includes(left) ||
+                !first.template.eligible[right] || !second.template.eligible[left]) continue;
+            const firstMembers = [...first.team.members];
+            const secondMembers = [...second.team.members];
+            firstMembers[a.index] = right;
+            secondMembers[b.index] = left;
+            while (prefixes.length <= first.index) {
+              if (addScheduledRuns(ctx, prefix, saved.schedule[prefixes.length - 1], deadline) < 0) return best;
+              prefixes.push({...prefix, stepCount: prefix.steps.length});
+            }
+            const {stepCount, ...snapshot} = prefixes[first.index];
+            const state = {...snapshot, steps: prefix.steps.slice(0, stepCount)};
+            const replacements = new Map([[first.index, firstMembers], [second.index, secondMembers]]);
+            const candidate = replaySwap(ctx, saved, state, first.index, replacements, deadline);
+            if (candidate && compare(candidate, best) > 0) {
+              best = candidate;
+              if (reachedBound(best)) return best;
+            }
+          }
+        }
+      }
+      if (best === result) break;
+      result = best;
+    }
+    return result;
+  }
+
+  function planWithBlocks(ctx, teams, switchWeight, deadline, prefix, report) {
+    const state = prefix ? {...prefix, steps: [...prefix.steps], remaining: [...prefix.remaining]} : newScheduleState(ctx);
+    while (state.runs < ctx.maxRuns) {
+      if (Date.now() >= deadline) return null;
+      report?.();
+      const room = planningRoom(ctx, state.remaining);
+      if (!room.some(Boolean)) break;
       const tea = state.tea > 0 && ctx.config.multiplier > 1;
       const multiplier = tea ? ctx.config.multiplier : 1;
       // Rank formations by a useful block rather than the remaining allowance.
       // Applying it still respects the cap, so the same policy can be retried under tighter limits.
-      const horizon = tea ? state.tea : Infinity;
+      const horizon = Math.min(tea ? state.tea : Infinity, ctx.config.mode === 'runs' ? ctx.maxRuns - state.runs : Infinity);
       let best;
       for (const template of teams) {
         const team = scoreTeam(ctx, template, state.remaining);
@@ -845,6 +937,93 @@ function createBondEngine() {
       if (!applied) break;
     }
     return state;
+  }
+
+  function searchRotations(ctx, best, compare, reachedBound, progress) {
+    const start = Date.now();
+    const budget = 12000;
+    const deadline = start + budget;
+    const teams = new Map();
+    let lastUpdate = -Infinity;
+    let lastPhase;
+    function report(phase, choice = best) {
+      const now = Date.now();
+      if (phase === lastPhase && now - lastUpdate < 125) return;
+      lastUpdate = now;
+      lastPhase = phase;
+      progress?.({rotationSearch: phase, searchProgress: Math.min(1, (now - start) / budget), runs: choice.runs, total: choice.total});
+    }
+    function remember(candidate) {
+      for (const row of mergeRows(candidate.steps)) {
+        if (Date.now() >= deadline) break;
+        const key = `${row.formationIndex}:${formationKey(row)}`;
+        if (!teams.has(key)) {
+          const team = loadSavedFormation(ctx, row);
+          if (team) teams.set(key, team);
+        }
+      }
+    }
+    function accept(candidate) {
+      if (!candidate || compare(candidate, best) <= 0) return;
+      const {steps, runs, total, remaining} = candidate;
+      const stalled = runs < ctx.maxRuns && planningRoom(ctx, remaining).some(Boolean);
+      best = {steps, runs, total, remaining, stalled};
+    }
+
+    if (ctx.templates.length > 1) {
+      report('seeds');
+      const legacyDeadline = start + 1200;
+      for (const block of [5, 20]) {
+        accept(greedy(ctx, null, {block, keep: 1, deadline: legacyDeadline}));
+        if (reachedBound(best)) return best;
+      }
+    }
+    remember(best);
+    if (best.steps.length > 1) {
+      report('swaps');
+      best = improveRotation(ctx, best, compare, reachedBound, Math.min(deadline, Date.now() + 3000), (choice) => report('swaps', choice));
+      if (reachedBound(best)) return best;
+      remember(best);
+    }
+
+    const seedDeadline = Math.min(deadline, Date.now() + 3600);
+    for (const [block, keep, focus] of [
+      [5, 1, null], [16, 0.98, 'gap'], [8, 1, 'expensive'], [32, 0.96, null],
+      [3, 1, 'gap'], [55, 0.98, 'expensive'],
+    ]) {
+      report('seeds');
+      const candidateDeadline = Math.min(seedDeadline, Date.now() + 950);
+      if (Date.now() >= candidateDeadline) break;
+      const candidate = greedy(ctx, () => report('seeds'), {block, keep, focus, deadline: candidateDeadline});
+      if (!candidate) continue;
+      accept(candidate);
+      if (reachedBound(best)) return best;
+      remember(candidate);
+    }
+
+    const reorderedDeadline = Math.min(deadline, Date.now() + 2000);
+    const savedRuns = best.runs;
+    const saved = savedSchedule(ctx, {...best, steps: mergeRows(best.steps)}, reorderedDeadline);
+    const pool = [...teams.values()];
+    if (saved && pool.length > 1) {
+      for (const [fraction, switchWeight, availableTeams] of [
+        [0, 0, saved.teams], [0.5, 0, pool], [0, 2, pool], [0.8, 0, pool], [0, 6, saved.teams],
+      ]) {
+        if (Date.now() >= reorderedDeadline) break;
+        report('reorder');
+        const attemptDeadline = Math.min(reorderedDeadline, Date.now() + 550);
+        const prefixRuns = Math.floor(savedRuns * fraction);
+        const prefix = prefixRuns ? replaySchedule(ctx, saved.schedule, attemptDeadline, prefixRuns) : undefined;
+        if (prefixRuns && !prefix) continue;
+        accept(planWithBlocks(ctx, availableTeams, switchWeight, attemptDeadline, prefix, () => report('reorder')));
+        if (reachedBound(best)) return best;
+      }
+    }
+    if (best.steps.length > 1 && Date.now() < deadline) {
+      report('swaps');
+      best = improveRotation(ctx, best, compare, reachedBound, deadline, (choice) => report('swaps', choice));
+    }
+    return best;
   }
 
   function searchBlockPlans(ctx, saved, baselineRuns, accept, deadline) {
@@ -1527,6 +1706,9 @@ function createBondEngine() {
     let ctx = prepare(catalog, account, config);
     const lanternMode = countMode || autoLanterns > 0 || manualLanterns.length > 0 || ctx.catchUpGoals.size > 0 || ctx.people.some((p) =>
       p.allowFixed15 && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15)));
+    const bounds = lanternMode ? {} : objectiveBounds(ctx);
+    const all = config.mode === 'all';
+    const reachedBound = (choice) => all ? choice.runs === bounds.lowerBound && completed(ctx, choice) : choice.total === bounds.upperBound;
     let checked = null;
     let result;
     if (lanternMode) {
@@ -1538,17 +1720,10 @@ function createBondEngine() {
       progress?.({runs: first.runs, total: first.total, segments: first.steps.length, verifying: true});
       checked = config.exact ? exact(ctx, first) : null;
       result = checked && !checked.noGoalWithinBudget ? checked : first;
-      if (!checked && ctx.templates.length > 1) {
-        const deadline = Date.now() + 1200;
-        const all = config.mode === 'all';
+      if ((!checked || checked.noGoalWithinBudget) && !reachedBound(result)) {
         const gap = (choice) => sum(ctx.targets.map((target, i) => Math.max(0, target - gained(ctx, choice.remaining, i))));
-        for (const block of [5, 20]) {
-          const candidate = greedy(ctx, null, {block, keep: 1, deadline});
-          if (!candidate) break;
-          const better = all ? gap(result) - gap(candidate) || result.runs - candidate.runs
-            : candidate.total - result.total || result.runs - candidate.runs;
-          if (better > 0) result = candidate;
-        }
+        const compare = (candidate, best) => (all ? gap(best) - gap(candidate) : candidate.total - best.total) || best.runs - candidate.runs;
+        if (result.steps.length) result = searchRotations(ctx, result, compare, reachedBound, progress);
       }
     }
     if (ctx.quest.bond > 0 && !ctx.quest.noBattle && !result.steps.length) {
@@ -1558,18 +1733,16 @@ function createBondEngine() {
         result.steps.push({...rowFor(ctx, fill, emptyGains, result.remaining, 0, false), fillOnly: true});
       }
     }
-    const bounds = lanternMode ? {} : objectiveBounds(ctx);
     function finish(chosen, exactResult, limit = ctx.maxRuns) {
       const shortfalls = countMode ? [] : ctx.people.flatMap((p, i) => {
         const gap = Math.max(0, ctx.targets[i] - ctx.initial[i] + chosen.remaining[i]);
         return gap ? [{id: p.id, gap, lockedCap: (chosen.ranks?.[i] ?? p.maxRank) < config.level}] : [];
       });
-      const reachedBound = config.mode === 'all' ? !shortfalls.length && chosen.runs === bounds.lowerBound : chosen.total === bounds.upperBound;
       const splitAfter = new Set(chosen.feeds?.flatMap(({afterRun, filledAfter}) => filledAfter == null ? [afterRun] : [afterRun, filledAfter]));
       return {...chosen, steps: mergeRows(chosen.steps, splitAfter), switches: countSwitches(chosen.steps),
         ap: chosen.runs * ctx.quest.ap, limit: Number.isFinite(limit) ? limit : null,
         eligible: ctx.eligible.filter(Boolean).length, shortfalls, lanterns: ctx.people.filter((p) => p.lantern).length,
-        proven: Boolean((exactResult && !exactResult.noGoalWithinBudget || reachedBound) && !ctx.unsupported.length && !ctx.missingThresholds.length),
+        proven: Boolean((exactResult && !exactResult.noGoalWithinBudget || reachedBound(chosen)) && !ctx.unsupported.length && !ctx.missingThresholds.length),
         noGoalWithinBudget: Boolean(exactResult?.noGoalWithinBudget && !ctx.unsupported.length && !ctx.missingThresholds.length),
         unsupported: ctx.unsupported, missingThresholds: ctx.missingThresholds, bounds};
     }
