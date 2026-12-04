@@ -79,6 +79,11 @@
             <div class="grid two lantern-auto">
               <label>自动分配的梦火数量<input id="auto-lanterns" type="number" min="0" step="1" value="0" required></label>
               <label class="check"><input id="auto-lanterns-finish" type="checkbox">自动分配的梦火必须全部喂完并刷满</label>
+              <label>自动分配方式<select id="auto-lanterns-strategy" aria-describedby="auto-lanterns-strategy-note">
+                <option value="optimal">最优分配</option>
+                <option value="bond15">优先刷到 15 绊</option>
+              </select></label>
+              <p class="note" id="auto-lanterns-strategy-note">最优分配按规划目标择优。优先刷到 15 绊按当前羁绊等级从高到低分配，同级时优先给预计更快刷满下一等级的从者。</p>
             </div>
             <section class="lantern-catch-up" aria-labelledby="lantern-catch-up-title">
               <div class="section-top">

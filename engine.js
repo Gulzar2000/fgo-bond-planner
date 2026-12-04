@@ -464,6 +464,15 @@ function createBondEngine() {
     return remaining.map((room, i) => Math.min(room, Math.max(0, targets[i] - ctx.initial[i] + room)));
   }
 
+  function estimateBondPerRun(person, questBond, groups) {
+    const base = Math.max(questBond, 1);
+    const targeted = groups.map((group) => sum(group.effects.map((effect) =>
+      targetMatches(effect, person.traits) ? effect.rate + effect.flat * 1000 / base : 0)));
+    const gearRate = sum(targeted.sort((a, b) => b - a).slice(0, 4));
+    const eventRate = sum(person.effects.map((effect) => effect.rate + effect.flat * 1000 / base));
+    return questBond * (1.4 + (gearRate + eventRate) / 1000);
+  }
+
   function teamTemplates(ctx, remaining, scoreRoom, fillOnly) {
     const fixed = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
@@ -471,12 +480,9 @@ function createBondEngine() {
     const pool = ctx.people.map((person, i) => ({person, i}))
       .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]));
     const fixedCost = sum(ctx.slots.map((s, i) => (fixed[i] == null ? 0 : ctx.people[fixed[i]].cost) + (s.support ? 0 : s.lock?.cost ?? 0)));
+    const groups = [...ctx.ownGroups, ...ctx.supportGroups];
     const estimates = new Map(pool.map(({person, i}) => {
-      const targeted = [...ctx.ownGroups, ...ctx.supportGroups].map((g) => sum(g.effects.map((e) =>
-        targetMatches(e, person.traits) ? e.rate + e.flat * 1000 / Math.max(ctx.quest.bond, 1) : 0)));
-      const affinity = sum(targeted.sort((a, b) => b - a).slice(0, 4));
-      const eventRate = sum(person.effects.map((e) => e.rate + e.flat * 1000 / Math.max(ctx.quest.bond, 1)));
-      const estimate = ctx.quest.bond * (1.4 + (affinity + eventRate) / 1000);
+      const estimate = estimateBondPerRun(person, ctx.quest.bond, groups);
       const partyBoost = activeBond15(ctx, remaining, i) ? ctx.quest.bond * bond15Rate / 1000 : 0;
       return [i, (fillOnly ? estimate : Math.min(scoreRoom[i], estimate) + 0.015 * Math.min(remaining[i], estimate)) + partyBoost];
     }));
@@ -1207,6 +1213,7 @@ function createBondEngine() {
 
   function lanternAllocation(ctx, selected, budget, strategy) {
     const countMode = ctx.config.mode === 'lanterns';
+    const prioritizeBond15 = Boolean(ctx.autoLanternPace);
     const maxAdditional = ctx.people.map((p, i) => ctx.eligible[i] && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15))
       ? 15 - p.maxRank : 0);
     const manual = maxAdditional.map(() => 0);
@@ -1237,11 +1244,14 @@ function createBondEngine() {
     let unused = budget;
     while (unused > 0) {
       let chosen = -1;
+      let highestRank = prioritizeBond15 ? -1 : 0;
       let lowest = Infinity;
       for (const [i, person] of ctx.people.entries()) {
         if (personalCaps[i] != null) continue;
         const assigned = manual[i] + automatic[i];
         if (assigned >= maxAdditional[i]) continue;
+        const rank = prioritizeBond15 ? person.rank : 0;
+        if (rank < highestRank) continue;
         const limit = threshold(person, person.maxRank + assigned);
         const distance = Math.max(0, limit - person.points);
         const neededForGoal = ctx.config.mode === 'all' && limit - person.points < ctx.targets[i];
@@ -1249,9 +1259,10 @@ function createBondEngine() {
         const demand = ctx.config.mustFinishAuto || countMode
           ? nextCap - person.points : distance + (nextCap - limit) * 0.03;
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
-        const priority = demand / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
-          / (person.maxRank + assigned === 14 ? strategy.bond15 : 1);
-        if (priority < lowest) { chosen = i; lowest = priority; }
+        const priority = prioritizeBond15 ? (nextCap - person.points) / ctx.autoLanternPace[i]
+          : demand / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
+            / (person.maxRank + assigned === 14 ? strategy.bond15 : 1);
+        if (rank > highestRank || priority < lowest) { chosen = i; highestRank = rank; lowest = priority; }
       }
       if (chosen < 0) break;
       automatic[chosen]++;
@@ -1280,14 +1291,18 @@ function createBondEngine() {
     });
     let count = sum(levels.map((level, i) => level - ctx.people[i].maxRank));
     while (count < target) {
+      const highestAutoRank = ctx.autoLanternPace ? ctx.people.reduce((highest, person, i) =>
+        ctx.automatic[i] && levels[i] < person.maxRank + ctx.quotas[i] ? Math.max(highest, person.rank) : highest, -1) : -1;
       let chosen = -1;
       let best = Infinity;
       for (const [i, person] of ctx.people.entries()) {
         const next = levels[i] + 1;
         if (next > person.maxRank + ctx.quotas[i]) continue;
+        if (ctx.automatic[i] && person.rank < highestAutoRank) continue;
         const gap = Math.max(0, threshold(person, next) - person.points - goals[i]);
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
-        const priority = gap / affinity / (1 + (person.locked ? strategy.locked : 0)) / (next === 15 ? strategy.bond15 : 1);
+        const priority = ctx.autoLanternPace ? gap / ctx.autoLanternPace[i]
+          : gap / affinity / (1 + (person.locked ? strategy.locked : 0)) / (next === 15 ? strategy.bond15 : 1);
         if (priority < best) { chosen = i; best = priority; }
       }
       if (chosen < 0) break;
@@ -1417,6 +1432,13 @@ function createBondEngine() {
 
   function chooseLanternPlan(ctx, selected, budget, progress) {
     const countMode = ctx.config.mode === 'lanterns';
+    if (budget > 0 && ctx.config.autoLanternStrategy === 'bond15') {
+      const groups = ctx.templates.map((template) => template.supportIndex >= 0
+        ? [...template.ownGroups, ...ctx.supportGroups] : template.ownGroups);
+      const autoLanternPace = ctx.people.map((person, i) => Math.max(1, ...ctx.templates.map((template, j) =>
+        template.eligible[i] ? estimateBondPerRun(person, ctx.quest.bond, groups[j]) : 0)));
+      ctx = {...ctx, autoLanternPace};
+    }
     const strategies = budget > 0 || countMode ? [{locked: 0, bond15: 1}, {locked: 0.8, bond15: 1.4}, {locked: 0.2, bond15: 3}]
       : [{locked: 0, bond15: 1}];
     if (countMode && ctx.templates.length > 1) {

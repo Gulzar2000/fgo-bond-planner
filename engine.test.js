@@ -391,6 +391,43 @@ test('auto allocation chooses a servant and keeps the compulsory target separate
   assert.deepEqual(result.feeds, [{afterRun: 0, id: 1, level: 11, source: 'auto'}]);
 });
 
+test('Bond 15 allocation prioritizes the current rank and works down as higher ranks reach capacity', () => {
+  const data = catalog([person(1), person(2), person(3), person(4)]);
+  const player = account([held(1, 1250, 12, 14), held(2, 1300, 13, 13), held(3, 1400, 14, 14), held(4, 1000, 10, 10)]);
+  const result = plan(data, player, config({mode: 'all', level: 10, autoLanterns: 3, mustFinishAuto: true,
+    autoLanternStrategy: 'bond15'}));
+  assert.equal(result.lanternPlan.complete, true);
+  assert.deepEqual(result.feeds.filter(({id}) => id === 3).map(({level}) => level), [15]);
+  assert.deepEqual(result.feeds.filter(({id}) => id === 2).map(({level}) => level), [14, 15]);
+  assert.ok(result.feeds.every(({id}) => id === 2 || id === 3));
+});
+
+test('Bond 15 allocation favors the faster next rank when all candidates are at Bond 10', () => {
+  const farther = {...person(1), growth: growth.map((points, i) => i >= 10 ? points + 50 : points)};
+  const data = catalog([farther, person(2)]);
+  const player = account([held(1, 1000, 10), held(2, 1000, 10)]);
+  const settings = config({mode: 'all', level: 10, autoLanterns: 1, mustFinishAuto: true, autoLanternStrategy: 'bond15'});
+  const result = plan(data, player, settings);
+  assert.deepEqual(result.feeds.map(({id, level}) => [id, level]), [[2, 11]]);
+  assert.equal(result.runs, 10);
+  const quest = {...settings.quest, eventEffects: {1: [{...effect(1000), team: false}]}};
+  const boosted = plan(data, player, {...settings, quest});
+  assert.deepEqual(boosted.feeds.map(({id, level}) => [id, level]), [[1, 11]]);
+  assert.equal(boosted.runs, 8);
+});
+
+test('the dreamfire count goal also uses higher ranked auto recipients first when requested', () => {
+  const higher = {...person(1), growth: growth.map((points, i) => i >= 14 ? points + 400 : points)};
+  const data = catalog([higher, person(2)]);
+  const player = account([held(1, 1400, 14, 14), held(2, 1000, 10, 10)]);
+  const settings = config({mode: 'lanterns', lanternTarget: 1, autoLanterns: 2, quest: {bond: 100, ap: 40}, slots: [{}]});
+  const optimal = plan(data, player, settings);
+  assert.deepEqual(optimal.feeds.map(({id, level}) => [id, level]), [[2, 11]]);
+  const bond15 = plan(data, player, {...settings, autoLanternStrategy: 'bond15'});
+  assert.deepEqual(bond15.feeds.map(({id, level}) => [id, level]), [[1, 15]]);
+  assert.equal(bond15.lanternPlan.complete, true);
+});
+
 test('a second lantern waits for the first unlocked cap and reports the unmet quota within a short budget', () => {
   const data = catalog([person(1)]);
   const result = plan(data, account([held(1, 1000, 10, 10)]), config({level: 9, runLimit: 12, slots: [{}],

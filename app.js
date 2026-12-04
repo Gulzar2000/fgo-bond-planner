@@ -27,7 +27,7 @@ const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
 const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern',
   'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
-  'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'lantern-target'];
+  'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'auto-lanterns-strategy', 'lantern-target'];
 const libraryFields = ['library-search', 'library-type', 'library-war'];
 const phaseDefaults = new Set(['quest-ap', 'quest-bond', 'support', 'grand-mode', 'grand-max']);
 const questProfiles = new Map();
@@ -843,6 +843,7 @@ function configFromForm() {
     finishLanterns: mode !== 'lanterns' && $('lantern').checked,
     lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
     autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
+    autoLanternStrategy: $('auto-lanterns-strategy').value,
     manualLanterns: [...manualLanterns.values()],
     lanternCatchUpIds: deployablePendingLanterns().filter(({id}) => lanternCatchUpIds.has(id)).map(({id}) => id),
     eventBonus: $('event').checked, frontBonus: $('front').checked,
