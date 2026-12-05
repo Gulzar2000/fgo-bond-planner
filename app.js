@@ -13,6 +13,13 @@ const ceInfo = new Map(catalog.ces.map((ce) => [ce.id, ce]));
 const otherCEByKey = new Map(engine.otherCEs.map((ce) => [`${ce.id}:0`, ce]));
 const questKey = (quest) => `${quest.id}/${quest.phase}`;
 const presets = new Map(catalog.quests.map((quest) => [questKey(quest), quest]));
+function installTeamData(pack) {
+  for (const person of pack.servants) personInfo.set(person.id, person);
+  for (const ce of pack.ces.filter(engine.isSelectableCE)) ceInfo.set(ce.id, ce);
+  Object.assign(catalog, {servants: [...personInfo.values()], ces: [...ceInfo.values()],
+    rateCap: pack.rateCap, maxCost: pack.maxCost, version: pack.version});
+  initialQuestFields.cost = String(pack.maxCost);
+}
 const blankSlot = () => ({servant: null, ce: '', grand: false, rewardCe: '', support: false});
 let locked = Array.from({length: 6}, blankSlot);
 let formations = [{locked}];
@@ -40,6 +47,7 @@ let showingFewer = false;
 let resultConfig = null;
 const currentStages = new WeakMap();
 let worker = null;
+let updatingGameData = false;
 
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -131,6 +139,7 @@ function savePlannerCache(saveQuest = true) {
     if (saveQuest) {
       questProfiles.set(quest, {fields: readFields(questFields), formations: formationDrafts().map((draft) =>
         ({...draft, locked: draft.locked.map((slot) => ({...slot}))})), activeFormation,
+        recollectionGrandDefaults: presets.get(quest)?.mashPaladin ? true : undefined,
         fixed15Ids: [...fixed15Ids], excludedServants: [...excludedServants], supplementedCEs: [...supplementedCEs],
         manualLanterns: [...manualLanterns.values()], lanternCatchUpIds: [...lanternCatchUpIds]});
     }
@@ -175,7 +184,11 @@ function openQuestProfile(key) {
   $('quest').value = key;
   restoreFields(questFields.filter((id) => !phaseDefaults.has(id)), initialQuestFields);
   updateQuest();
-  restoreFields(questFields, saved.fields);
+  // Before these stages had Grand data, an untouched profile saved false/0.
+  const oldRecollectionDefault = presets.get(key)?.mashPaladin && !saved.recollectionGrandDefaults &&
+    saved.fields?.['grand-mode'] === false && saved.fields['grand-max'] === '0';
+  restoreFields(oldRecollectionDefault ? questFields.filter((id) => id !== 'grand-mode' && id !== 'grand-max') : questFields,
+    saved.fields);
   for (const id of list(saved.fixed15Ids)) if (personInfo.has(id)) fixed15Ids.add(id);
   for (const id of list(saved.lanternCatchUpIds)) if (personInfo.has(id)) lanternCatchUpIds.add(id);
   for (const entry of list(saved.manualLanterns)) {
@@ -269,7 +282,9 @@ function editFormation(action) {
 }
 
 function updateRunButton() {
-  $('run').disabled = Boolean(worker) || !canPlan();
+  const busy = Boolean(worker) || updatingGameData;
+  $('run').disabled = busy || !canPlan();
+  $('update-quests').disabled = $('update-team').disabled = busy || !cacheReady;
 }
 
 function availableSupport(quest) {
@@ -297,6 +312,7 @@ function updateQuest() {
   if (preset?.extraCost) parts.push('此关卡另有入场道具，AP 预算只计算 AP。');
   if (preset?.grand) parts.push(preset.summaryOnly ? '已按冠位战启用冠位编成，请核对本阶段的实战限制。' : '已加载冠位编成位置。');
   if (preset?.classLabel) parts.push(`仅可编入 ${preset.classLabel}。`);
+  if (preset?.mashPaladin) parts.push('编入玛修时固定为圣骑士（COST 16）。「占星的旅途」生效时全队羁绊 +20%。');
   $('quest-note').textContent = parts.join(' ');
   $('active-quest').replaceChildren(element('h2', preset?.name ?? '自定义关卡'),
     element('p', preset ? `关卡 ${preset.id} · 进度 ${preset.phase} · ${recommendedLevel(preset.level, preset.noBattle)}` : '填写每局消耗和基础羁绊。', 'note'));
@@ -438,11 +454,31 @@ function editManualPerson(person, onSave) {
   const minimum = person.id === 800100 ? 5 : 10;
   fillChoices(level, person.growth.slice(minimum - 1).map((_, i) => option(i + minimum, `Lv.${i + minimum}`)), previous?.maxRank ?? minimum);
   levelLabel.append(level);
+  const ascensionLabel = element('label', '最高已解锁战斗形象');
+  const ascension = element('select');
+  fillChoices(ascension, [0, 2, 4].map((value, i) => option(value, `第 ${i + 1} 形象`)), previous?.ascension ?? 4);
+  ascensionLabel.append(ascension);
+  const costumes = element('details', '', 'manual-costumes');
+  costumes.append(element('summary', '已解锁灵衣'));
+  const now = Date.now();
+  const costumeOptions = Object.entries(person.variants).filter(([, variant]) =>
+    !variant.storyOnly && engine.costumeReleasedInCn(variant, now));
+  for (const [form, variant] of costumeOptions) {
+    const label = element('label', '', 'check');
+    const checkbox = element('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = variant.costumeId;
+    checkbox.checked = previous?.availableForms?.includes(Number(form)) ?? false;
+    label.append(checkbox, variant.name);
+    costumes.append(label);
+  }
   const error = element('p', '', 'error');
   error.hidden = true;
   const confirm = element('button', '锁定从者', 'primary');
   confirm.type = 'submit';
-  form.append(element('p', '手动录入的从者仅用于锁定位置。填写游戏中的累计点数。', 'note'), pointsLabel, levelLabel, error, confirm);
+  form.append(element('p', '手动录入的从者仅用于锁定位置。填写游戏中的累计点数。', 'note'), pointsLabel, levelLabel, ascensionLabel);
+  if (costumeOptions.length) form.append(costumes);
+  form.append(error, confirm);
   form.onsubmit = (event) => {
     event.preventDefault();
     const amount = Number(points.value);
@@ -452,8 +488,10 @@ function editManualPerson(person, onSave) {
       error.hidden = false;
       return;
     }
+    const selected = Number(ascension.value);
+    const unlockedCostumes = [...costumes.querySelectorAll('input:checked')].map((input) => Number(input.value));
     manualPeople.set(person.id, {id: person.id, points: amount, rank: person.growth.filter((threshold) => threshold <= amount).length,
-      maxRank: cap, ascension: 4, grand: false});
+      maxRank: cap, ascension: selected, availableForms: engine.unlockedForms(person, selected, unlockedCostumes), grand: false});
     picker.close();
     onSave(person.id);
   };
@@ -466,10 +504,12 @@ function pickServant(slot, index) {
   const createEntry = (person, data) => ({id: person.id, key: person.id, name: person.name, search: `No.${person.no}`,
     detail: data ? `Lv.${data.rank}/${data.maxRank} · ${fmt(data.points)} 点` : `No.${person.no} · 手动输入点数`,
     portrait: `portraits/svt-${person.id}.png`, person});
-  const imported = [...captured.values()].filter((person) => engine.canDeploy(quest, personInfo.get(person.id), person.ascension))
+  const imported = [...captured.values()].filter((person) => engine.canDeploy(quest, personInfo.get(person.id), person))
     .map((person) => createEntry(personInfo.get(person.id), person));
   const all = catalog.servants.filter((person) => person.growth.length >= (person.id === 800100 ? 5 : 10))
-    .filter((person) => engine.canDeploy(quest, person, captured.get(person.id)?.ascension ?? manualPeople.get(person.id)?.ascension ?? 4))
+    .filter((person) => engine.canDeploy(quest, person, captured.get(person.id) ?? {
+      ascension: 4, availableForms: Object.keys(person.variants).filter((form) => !person.variants[form].storyOnly).map(Number),
+    }))
     .map((person) => createEntry(person, captured.get(person.id) ?? manualPeople.get(person.id)));
   const save = (id) => {
     if (slot.servant !== id) { slot.grand = false; slot.rewardCe = ''; }
@@ -623,7 +663,7 @@ function lanternRecipients() {
   const quest = ceQuest();
   return accountForPlan().servants.filter((row) => row.maxRank >= 10 && row.maxRank < 15 &&
     (!excludedServants.has(row.id) || pinned.has(row.id)) && personInfo.get(row.id)?.growth[14] != null &&
-    engine.canDeploy(quest, personInfo.get(row.id), row.ascension));
+    engine.canDeploy(quest, personInfo.get(row.id), row));
 }
 
 function pickLanternServant() {
@@ -646,7 +686,7 @@ function pendingLanterns() {
 
 function deployablePendingLanterns() {
   const quest = ceQuest();
-  return pendingLanterns().filter(({id, ascension}) => engine.canDeploy(quest, personInfo.get(id), ascension));
+  return pendingLanterns().filter((row) => engine.canDeploy(quest, personInfo.get(row.id), row));
 }
 
 function renderLanternCatchUp() {
@@ -693,7 +733,7 @@ function renderLanternSettings() {
     const row = element('div', '', 'manual-lantern-row');
     const person = owned.get(entry.id);
     const available = person && person.maxRank >= 10 && (!excludedServants.has(entry.id) || pinned.has(entry.id)) &&
-      engine.canDeploy(quest, personInfo.get(entry.id), person.ascension);
+      engine.canDeploy(quest, personInfo.get(entry.id), person);
     const name = element('strong', personName(entry.id));
     const target = element('label', '最高羁绊等级');
     const level = element('select');
@@ -960,11 +1000,24 @@ function cancelWork() {
   updateRunButton();
 }
 
+function searchMemoryMode() {
+  const availableMb = globalThis.AndroidPlanner?.availableMemoryMb?.();
+  if (Number.isFinite(availableMb) && availableMb >= 0) {
+    return availableMb <= 512 ? 'low' : availableMb <= 1024 ? 'balanced' : 'normal';
+  }
+  const totalGiB = navigator.deviceMemory;
+  if (!Number.isFinite(totalGiB)) return 'balanced';
+  return totalGiB <= 2 ? 'low' : totalGiB <= 4 ? 'balanced' : 'normal';
+}
+
 function calculate(event) {
   event.preventDefault();
-  if (!canPlan() || worker) return;
+  if (!canPlan() || worker || updatingGameData) return;
   clearResult();
-  const config = configFromForm();
+  runCalculation({...configFromForm(), memoryMode: searchMemoryMode()});
+}
+
+function runCalculation(config) {
   const script = `const createBondEngine = ${createBondEngine.toString()};
     self.onmessage = ({data:{catalog,account,config}}) => {
       try { postMessage({result: createBondEngine().plan(catalog, account, config, (progress) => postMessage({progress}))}); }
@@ -979,12 +1032,12 @@ function calculate(event) {
   } finally {
     URL.revokeObjectURL(url);
   }
-  $('run').disabled = true;
+  updateRunButton();
   $('cancel').hidden = false;
   const progressBar = $('search-progress');
   progressBar.removeAttribute('value');
   progressBar.hidden = false;
-  $('working').textContent = '正在计算编成…';
+  $('working').textContent = config.memoryMode === 'low' ? '正在以节省内存模式计算…' : '正在计算编成…';
   const rotationStages = {
     seeds: '正在尝试不同的起手排法…', swaps: '正在跨队调整从者和礼装…', reorder: '正在重排已有编队…',
     durations: '正在重新分配各队局数…', lanterns: '正在搜索包含梦火的轮换方案…', budget: '正在复核 AP 上限内的编队…',
@@ -1008,8 +1061,19 @@ function calculate(event) {
     resultConfig = config;
     renderResult();
   };
-  worker.onerror = () => { cancelWork(); setError('本地计算线程启动失败。请试用 Edge 或 Chrome。'); };
-  worker.postMessage({catalog: {servants: catalog.servants, ces: catalog.ces, rateCap: catalog.rateCap}, account: accountForPlan(), config});
+  worker.onerror = (event) => {
+    event.preventDefault();
+    cancelWork();
+    if (config.memoryMode !== 'low') {
+      runCalculation({...config, memoryMode: 'low'});
+      return;
+    }
+    $('working').textContent = '';
+    setError('计算线程中断。请减少同时规划的从者或编队后重试。');
+  };
+  const player = accountForPlan();
+  const servants = player.servants.map(({id}) => personInfo.get(id)).filter(Boolean);
+  worker.postMessage({catalog: {servants, ces: catalog.ces, rateCap: catalog.rateCap}, account: player, config});
 }
 
 const personName = (id) => personInfo.get(id)?.name ?? `${id}`;
@@ -1085,6 +1149,7 @@ function stageMilestones(step, lanternMode) {
 }
 
 function renderSelectedPlan(result) {
+  $('result-quest').textContent = resultConfig.quest.name;
   const all = resultConfig.mode === 'all';
   const lanternMode = resultConfig.mode === 'lanterns';
   const lantern = result.lanternPlan;
@@ -1103,6 +1168,8 @@ function renderSelectedPlan(result) {
   else if (result.proven) notes.push('按当前模型已证明全局最优。');
   else if (result.noGoalWithinBudget) notes.push('已证明当前预算无法让全员达标。');
   else notes.push('当前找到的轮换方案。尚未证明全局最优。');
+  if (resultConfig.memoryMode === 'low') notes.push('已采用节省内存的搜索范围。');
+  if (result.segmentLimitReached) notes.push('已达到本次可保留的编队段数上限，结果包含已完成的规划。');
   if (!result.proven && !result.unsupported.length && !result.missingThresholds.length) {
     if (all && result.bounds.lowerBound != null) notes.push(`理论最少 ${fmt(result.bounds.lowerBound)} 局。`);
     if (!all && result.bounds.upperBound != null) notes.push(`理论上限 ${fmt(result.bounds.upperBound)} 点。`);
@@ -1195,12 +1262,27 @@ function renderSelectedPlan(result) {
       if (icon) name.append(icon);
       name.append(document.createTextNode(wearer));
       nameCell.append(name);
+      if (step.formLabels[pos]) {
+        nameCell.append(stageValue(element('span', `${step.formLabels[pos]} · COST ${step.servantCosts[pos]}`, 'stage-form'),
+          previous && step.forms[pos] !== previous.forms[pos]));
+      }
+      for (const {card, level, role, forms} of step.formCoverage[pos] ?? []) {
+        const line = element('span', '', 'stage-coverage');
+        line.append(element('span', `${card}${variantText(level)} · ${role === 'wearer' ? '佩戴条件' : '受益形象'}`, 'stage-coverage-source'));
+        for (const {name, unlocked} of forms) {
+          const item = element('span', unlocked ? name : `${name}（未解锁）`, 'stage-coverage-form');
+          if (!unlocked) item.classList.add('stage-form-locked');
+          line.append(item);
+        }
+        nameCell.append(line);
+      }
       row.append(element('td', String(pos + 1)), nameCell, cardCell,
         element('td', gains.has(id) ? `+${fmt(gains.get(id))}` : '—'));
       body.append(row);
     }
     table.append(head, body);
     detail.append(label, table);
+    if (step.mashStargazing) detail.append(element('p', '玛修「占星的旅途」 · 全队羁绊 +20%（含后排）', 'note stage-note'));
     if (step.bond15.length) {
       detail.append(element('p', `本段梦火的指引 +${step.bond15.length * 25}% · ${step.bond15.map(personName).join('、')}`, 'note stage-note'));
     }
@@ -1255,7 +1337,7 @@ function saveCsv() {
     const safe = /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
     return `"${safe.replaceAll('"', '""')}"`;
   };
-  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队', '本段到达等级']];
+  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队', '本段到达等级', '战斗形象', '礼装形象条件']];
   let end = 0;
   for (const step of result.steps) {
     const start = end + 1;
@@ -1268,7 +1350,9 @@ function saveCsv() {
       rows.push([step.runs ? start : '', step.runs ? end : '', i + 1, isSupport ? '助战' : personName(id), ...step.cards[i].map((ce) =>
         ce ? `${ce.name}${variantText(ce.level)}` : ''), gains.get(id) ?? 0, step.tea ? '使用' : '',
         step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '', `编队 ${step.formationIndex + 1}`,
-        (milestones.get(id) ?? []).map((level) => `Lv.${level}`).join(' / ')]);
+        (milestones.get(id) ?? []).map((level) => `Lv.${level}`).join(' / '), step.formLabels[i],
+        step.formCoverage[i].map(({card, level, role, forms}) => `${card}${variantText(level)} · ${role === 'wearer' ? '佩戴条件' : '受益形象'} · ${forms
+          .map(({name, unlocked}) => unlocked ? name : `${name}（未解锁）`).join('、')}`).join(' / ')]);
     });
   }
   const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
@@ -1303,7 +1387,7 @@ function captureResult() {
     const properties = ['display', 'box-sizing', 'width', 'min-width', 'max-width', 'min-height', 'margin', 'padding',
       'background-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-radius', 'box-shadow',
       'color', 'font-family', 'font-size', 'font-weight', 'font-variant-numeric', 'line-height',
-      'text-align', 'white-space', 'vertical-align', 'overflow-wrap', 'border-collapse', 'list-style-type',
+      'text-align', 'white-space', 'vertical-align', 'overflow-wrap', 'border-collapse', 'table-layout', 'list-style-type',
       'grid-template-columns', 'flex-wrap', 'gap', 'align-items', 'justify-content', 'justify-items'];
     originalElements.forEach((node, i) => {
       const computed = getComputedStyle(node);
@@ -1362,7 +1446,7 @@ async function saveScreenshot() {
   }
 }
 
-$('version').textContent = `游戏资料 ${catalog.version}`;
+$('version').textContent = '正在加载资料…';
 $('cost').value = catalog.maxCost;
 fillChoices($('size'), Array.from({length: 6}, (_, i) => option(i + 1, `${i + 1} 位`)), 6);
 fillChoices($('level'), Array.from({length: 16}, (_, i) => option(i + 1, `Lv.${i + 1}`)), 10);
@@ -1396,7 +1480,7 @@ $('support').addEventListener('change', updateSlot);
 $('region').addEventListener('change', updateSlot);
 $('grand-mode').addEventListener('change', () => {
   $('grand-max').disabled = !$('grand-mode').checked;
-  if ($('grand-mode').checked && !Number($('grand-max').value)) $('grand-max').value = 1;
+  if ($('grand-mode').checked && !Number($('grand-max').value)) $('grand-max').value = presets.get($('quest').value)?.grandMax || 1;
   updateSlot();
 });
 $('picker-close').addEventListener('click', () => $('card-picker').close());

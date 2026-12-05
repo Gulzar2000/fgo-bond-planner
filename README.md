@@ -33,7 +33,11 @@
 
 小规模题目会尝试穷举证明。大规模题目会显示当前方案及可计算的理论界。资料只有基础点数、存在未支持的编成限制，或缺少对应等级门槛时，页面会提示其影响。活动周回请同时核对入场道具、活动 Campaign、固定 NPC 及实战编成条件。规划以每局成功通关为前提。
 
-游戏资料由 [Chaldea](https://github.com/chaldea-center/chaldea) 本地数据导出，日期显示在页眉。`tools/export_catalog_test.dart` 可复制到 Chaldea 仓库的 `.build/standalone-bond/` 下，在已有离线游戏数据的环境中运行以刷新资料。独立应用运行时只需要本目录。求解器测试可用 `node --test engine.test.js` 执行。
+游戏资料由 [Chaldea](https://github.com/chaldea-center/chaldea) 本地数据导出，日期显示在页眉。`tools/export_catalog_test.dart` 可复制到 Chaldea 仓库的 `.build/standalone-bond/` 下，在已有离线游戏数据的环境中运行以刷新资料。将导出结果复制回本项目后，运行 `node tools/update-cn-costumes.js` 更新内置的国服灵衣表，也可把本地 `mstSvtCostume.json` 作为参数传入。规划和手动补录按设备当前时间判断表中灵衣是否开放，运行时可保持离线。求解器测试可用 `node --test engine.test.js` 执行。
+
+关卡页的「更新关卡资料」刷新目录、阶段点数、关卡限制和敌方职阶。顶部资料日期旁的「更新编成资料」刷新从者、羁绊礼装、灵衣开放时间及相关加成。更新直接连接 Chaldea 国服资料源和 Atlas 国服源，失败时尝试各自的全球源。成功的资料在本机缓存，账号抓包和编队设置留在本机。若新资料收录了之前无法识别的从者或礼装，重新导入抓包即可补齐账号记录。
+
+计算时，Android 版使用系统可用内存判断搜索范围，浏览器版使用可取得的设备内存估算，缺少估算时采用中等预算。内存较紧时会缩小候选范围并限制精确搜索缓存，小规模问题仍可尝试证明最优。
 
 离线卡面与职阶图标来自 Atlas Academy。可分别用 `node tools/cache-portraits.js <Chaldea 游戏数据目录>` 和 `node tools/export-quest-classes.js <Chaldea 游戏数据目录>` 刷新。
 

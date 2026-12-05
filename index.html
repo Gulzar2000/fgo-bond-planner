@@ -4,13 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; worker-src blob:; connect-src https://data-cn.chaldea.center https://data.chaldea.center https://api.atlas.chaldea.center https://api.atlasacademy.io; base-uri 'none'; form-action 'none'">
   <title>FGO 羁绊规划器</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="catalog.js"></script>
   <script defer src="quest-index.js"></script>
   <script defer src="quest-classes.js"></script>
   <script defer src="engine.js"></script>
+  <script defer src="data-update.js"></script>
   <script defer src="app.js"></script>
   <script defer src="quests.js"></script>
 </head>
@@ -18,8 +19,12 @@
   <header class="masthead">
     <div class="shell topbar">
       <div class="brand"><button type="button" id="navigate-back" class="back-action" aria-label="返回" hidden>‹</button><h1 id="screen-title">关卡</h1></div>
-      <span class="version" id="version"></span>
+      <div class="header-data">
+        <span class="version" id="version"></span>
+        <button type="button" id="update-team" disabled>更新编成资料</button>
+      </div>
     </div>
+    <p class="shell header-status" id="team-update-status" role="status" hidden></p>
   </header>
   <main class="shell">
     <section id="quest-library" aria-label="关卡列表">
@@ -30,7 +35,10 @@
           <label>章节 / 活动<select id="library-war"></select></label>
         </div>
       </div>
-      <div class="section-top library-heading"><span class="note" id="library-count" role="status"></span><button type="button" id="manual-planner">自定义关卡</button></div>
+      <div class="section-top library-heading"><span class="note" id="library-count" role="status"></span><div class="actions">
+        <button type="button" id="update-quests" disabled>更新关卡资料</button><button type="button" id="manual-planner">自定义关卡</button>
+      </div></div>
+      <p class="note" id="quest-update-status" role="status" hidden></p>
       <div class="quest-list" id="library-rows"></div>
       <button id="library-more" type="button" class="more-button" hidden>加载更多</button>
     </section>
@@ -165,6 +173,7 @@
           <button type="button" id="export-screenshot">导出截图</button>
         </div>
       </div>
+      <p class="note result-quest" id="result-quest"></p>
       <p class="note" id="export-status" role="status" hidden></p>
       <div id="plan-choice" class="plan-choice" role="group" aria-label="对照方案" hidden></div>
       <p id="switch-search-note" class="note" hidden></p>

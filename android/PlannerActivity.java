@@ -1,6 +1,7 @@
 package io.fgobond.planner;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Insets;
@@ -66,7 +67,9 @@ public final class PlannerActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if (!isAppAsset(url)) return missing();
+                if (!isAppAsset(url)) {
+                    return "GET".equals(request.getMethod()) && isGameData(url) ? null : missing();
+                }
                 String path = url.getPath();
                 if (path != null && path.matches("/assets/(portraits/(svt|ce)|class-icons/class)-[0-9]+\\.png")) {
                     try {
@@ -84,6 +87,7 @@ public final class PlannerActivity extends Activity {
                     case "quest-index.js":
                     case "quest-classes.js":
                     case "engine.js":
+                    case "data-update.js":
                     case "quests.js":
                     case "app.js": type = "text/javascript"; break;
                     default: return missing();
@@ -116,6 +120,18 @@ public final class PlannerActivity extends Activity {
         web.loadUrl(HOME);
     }
 
+    private static boolean isGameData(Uri url) {
+        if (!"https".equals(url.getScheme()) || (url.getPort() != -1 && url.getPort() != 443)) return false;
+        String host = url.getHost();
+        String path = url.getPath();
+        if (path == null) return false;
+        if ("data-cn.chaldea.center".equals(host) || "data.chaldea.center".equals(host)) {
+            return path.matches("/(?:version|wars|questPhases|questPhaseDetails|mappingData|mappingPatch|servants|craftEssences|baseSkills|baseFunctions|constData)(?:\\.\\d+)?\\.json");
+        }
+        return ("api.atlas.chaldea.center".equals(host) || "api.atlasacademy.io".equals(host))
+                && "/repo/CN/master/mstSvtCostume.json".equals(path);
+    }
+
     private static boolean isAppAsset(Uri url) {
         return "https".equals(url.getScheme()) && HOST.equals(url.getHost()) && url.getPort() == -1;
     }
@@ -137,6 +153,16 @@ public final class PlannerActivity extends Activity {
     }
 
     public final class ExportBridge {
+        @JavascriptInterface
+        public int availableMemoryMb() {
+            ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (manager == null) return -1;
+            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+            manager.getMemoryInfo(info);
+            if (info.lowMemory || manager.isLowRamDevice()) return 0;
+            return (int) Math.max(0, (info.availMem - info.threshold) / (1024 * 1024));
+        }
+
         @JavascriptInterface
         public void saveCsv(String csv) {
             if (csv != null) saveExport(csv.getBytes(StandardCharsets.UTF_8), "text/csv", "羁绊轮换.csv");

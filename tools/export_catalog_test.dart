@@ -77,6 +77,10 @@ void main() {
       });
     }
     final quests = <String, Object>{};
+    // The eight final-chapter Fantasy Trees each have six repeatable battles.
+    bool isFantasyTreeRecollection(int id) => id >= 4000801 && id <= 4000848;
+    // All 48 JP phases share these effective traits (battle background + phase).
+    const fantasyTreeField = [2878, 94000081, 94000180];
     bool repeatable(Quest q, int phase) => switch (q.afterClear) {
       QuestAfterClearType.repeatFirst => phase == (q.phases.firstOrNull ?? 1),
       QuestAfterClearType.repeatLast => phase == (q.phases.lastOrNull ?? 1),
@@ -110,6 +114,7 @@ void main() {
         if (q.recommendLv.isNotEmpty) 'level': q.recommendLv,
         ...phaseCost(data.quests[q.id] ?? q, q.phase, q.consumeType, q.consume),
         'bond': q.bond,
+        if (isFantasyTreeRecollection(q.id)) 'mashPaladin': true,
         if (q.isNoBattle) 'noBattle': true,
         'event': eventId,
         'field': q.questIndividuality,
@@ -148,6 +153,24 @@ void main() {
           'bond': d.bond > 0 ? d.bond : null,
           ...phaseCost(q, d.phase, type, d.actConsume ?? q.consume),
           'event': q.logicEventId ?? 0,
+          if (isFantasyTreeRecollection(q.id)) ...{
+            'mashPaladin': true,
+            'grand': true,
+            'grandPositions': [1, 2, 3, 4, 5, 6],
+            'grandMax': 5,
+            'field': fantasyTreeField,
+            'eventEffects': {
+              '800100': [
+                // Stargazer's Journey (skill 962097, function 3023).
+                {
+                  'team': true,
+                  'rate': 200,
+                  'flat': 0,
+                  'field': [94000081],
+                },
+              ],
+            },
+          },
           'summaryOnly': true,
         },
       );
@@ -224,6 +247,11 @@ void main() {
                     0,
                     BondReleaseReference.cn,
                   ),
+                  if (s.costume[limit] case final costume?) ...{
+                    'costumeId': costume.id,
+                    'name': costume.lName.cn,
+                    if (costume.costumeCollectionNo == 0) 'storyOnly': true,
+                  },
                 },
             },
             'eventTraits': [

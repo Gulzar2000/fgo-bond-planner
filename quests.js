@@ -1,15 +1,17 @@
 'use strict';
 
-const questIndex = globalThis.BOND_QUEST_INDEX;
-const questClasses = globalThis.BOND_QUEST_CLASSES;
+const builtIns = {index: globalThis.BOND_QUEST_INDEX, phases: globalThis.BOND_CATALOG.quests};
+let questIndex = builtIns.index;
+const questClasses = {...globalThis.BOND_QUEST_CLASSES};
 const questTypes = new Map([
   ['main', '主线'], ['free', '自由关卡'], ['friendship', '幕间物语'], ['event', '活动'],
   ['heroballad', '英雄诗篇'], ['warBoard', '圣杯战线'], ['autoExecute', '自动执行'],
 ]);
 const typeFilters = new Map([...questTypes, ['grand', '冠位战']]);
 const warName = (quest) => questIndex.wars[quest.war] || '其他章节';
-const libraryOrder = orderQuests(questIndex.quests.filter((quest) => repeatablePhase(quest) != null));
-const byQuest = new Map(libraryOrder.map((quest) => [quest.id, quest]));
+let libraryOrder = orderQuests(questIndex.quests.filter((quest) => repeatablePhase(quest) != null));
+let byQuest = new Map(libraryOrder.map((quest) => [quest.id, quest]));
+const dataVersions = {};
 const extraI = [8, 9, 11, 23];
 const extraII = [10, 25, 28, 33, 38, 40];
 const grandPracticeClasses = new Map([
@@ -87,6 +89,7 @@ function phasePreset(quest, phase) {
     extraCost: ['item', 'apAndItem'].includes(quest.costType),
     ...known, event: known?.event ?? quest.event ?? 0, summaryOnly, singleRun: !repeat, classLabel, allowedClassIds,
     grand: known?.grand ?? inferredGrand, grandMax: known?.grandMax ?? (inferredGrand ? 1 : 0),
+    eventEffects: known && plannerData.questEventEffects(known, catalog.servants),
     noBattle: Boolean(noBattle), bond: noBattle ? 0 : known?.bond ?? null, level: known?.level ?? (noBattle ? null : quest.level),
   };
 }
@@ -205,34 +208,118 @@ function renderRoute() {
   savePlannerCache(false);
 }
 
-const availableTypes = new Set(libraryOrder.map((quest) => quest.type));
-if (libraryOrder.some((quest) => quest.grandBoardWar)) availableTypes.add('grand');
-fillChoices($('library-type'), [option('', '全部类型'), ...[...typeFilters].filter(([id]) => availableTypes.has(id)).map(([id, label]) => option(id, label))]);
-const wars = new Map(libraryOrder.map((quest) => [quest.war, warName(quest)]));
-fillChoices($('library-war'), [option('', '全部章节 / 活动'), ...[...wars].map(([id, label]) => option(id, label))]);
+function renderLibraryFilters() {
+  const availableTypes = new Set(libraryOrder.map((quest) => quest.type));
+  if (libraryOrder.some((quest) => quest.grandBoardWar)) availableTypes.add('grand');
+  fillChoices($('library-type'), [option('', '全部类型'), ...[...typeFilters].filter(([id]) => availableTypes.has(id)).map(([id, label]) => option(id, label))], $('library-type').value);
+  const wars = new Map(libraryOrder.map((quest) => [quest.war, warName(quest)]));
+  fillChoices($('library-war'), [option('', '全部章节 / 活动'), ...[...wars].map(([id, label]) => option(id, label))], $('library-war').value);
+}
+
+function installData(kind, pack) {
+  dataVersions[kind] = pack.timestamp;
+  if (kind === 'team') {
+    installTeamData(pack);
+    return;
+  }
+  const merged = new Map(builtIns.index.quests.map((q) => [q.id, q]));
+  for (const quest of pack.index.quests) merged.set(quest.id, quest);
+  questIndex = {wars: {...builtIns.index.wars, ...pack.index.wars}, quests: [...merged.values()]};
+  for (const phase of pack.phases) {
+    const key = questKey(phase);
+    const before = presets.get(key);
+    const fields = questProfiles.get(key)?.fields;
+    if (fields && before) {
+      if (fields['quest-ap'] === String(before.ap ?? '')) fields['quest-ap'] = String(phase.ap ?? '');
+      if (fields['quest-bond'] === String(before.bond ?? '')) fields['quest-bond'] = String(phase.bond ?? '');
+    }
+    presets.set(key, phase);
+  }
+  questClasses.phases = {...globalThis.BOND_QUEST_CLASSES.phases, ...pack.classes};
+  libraryOrder = orderQuests(questIndex.quests.filter((quest) => repeatablePhase(quest) != null));
+  byQuest = new Map(libraryOrder.map((quest) => [quest.id, quest]));
+}
+
+async function updateData(kind) {
+  if (updatingGameData || worker) return;
+  updatingGameData = true;
+  const status = $(kind === 'quests' ? 'quest-update-status' : 'team-update-status');
+  updateRunButton();
+  status.hidden = false;
+  status.textContent = '正在连接 Chaldea 资料源…';
+  try {
+    const pack = await plannerData.download(kind, (done, total) => {
+      status.textContent = total ? `正在下载资料 ${done}/${total}…` : '正在整理资料…';
+    }, dataVersions[kind], builtIns);
+    if (!pack) {
+      status.textContent = '当前已是最新关卡资料。';
+      return;
+    }
+    await plannerData.save(kind, pack);
+    const activeKey = $('quest').value;
+    savePlannerCache();
+    cancelWork();
+    if ($('card-picker').open) $('card-picker').close();
+    installData(kind, pack);
+    if (kind === 'quests') {
+      renderLibraryFilters();
+      refreshLibrary();
+    } else {
+      $('version').textContent = `游戏资料 ${catalog.version}`;
+      $('cost').max = catalog.maxCost;
+      clearResult();
+    }
+    const [id, phase] = activeKey.split('/').map(Number);
+    const quest = byQuest.get(id);
+    if (quest && repeatablePhase(quest) === phase) presets.set(activeKey, phasePreset(quest, phase));
+    openQuestProfile(activeKey);
+    renderRoute();
+    status.textContent = kind === 'quests' ? `关卡已更新 · ${pack.version} · ${fmt(pack.phases.length)} 个可重复阶段` :
+      `编成已更新 · ${pack.version} · ${fmt(pack.servants.length)} 位从者 · ${fmt(pack.ces.length)} 张羁绊礼装`;
+  } catch (error) {
+    status.textContent = `更新失败，已保留现有资料。 ${error.message || '连接失败'}`;
+  } finally {
+    updatingGameData = false;
+    updateRunButton();
+  }
+}
+
 $('library-search').addEventListener('input', refreshLibrary);
 $('library-type').addEventListener('change', refreshLibrary);
 $('library-war').addEventListener('change', refreshLibrary);
 $('library-more').addEventListener('click', appendQuests);
 $('manual-planner').addEventListener('click', () => browse('#/planner'));
+$('update-quests').addEventListener('click', () => updateData('quests'));
+$('update-team').addEventListener('click', () => updateData('team'));
 $('navigate-back').addEventListener('click', () => {
   if (history.state?.bondEntry) browse('#/quests');
   else history.back();
 });
-const savedPlanner = readPlannerCache();
-restorePlannerCache(savedPlanner);
-const [savedId, savedPhase] = typeof savedPlanner.quest === 'string' ? savedPlanner.quest.split('/').map(Number) : [];
-const savedQuest = byQuest.get(savedId);
-if (savedQuest && repeatablePhase(savedQuest) === savedPhase) {
-  plannerKey = `${savedId}/${savedPhase}`;
-  presets.set(plannerKey, phasePreset(savedQuest, savedPhase));
-} else {
-  plannerKey = 'custom';
+async function initializeLibrary() {
+  const cached = await Promise.allSettled(['quests', 'team'].map((kind) => plannerData.read(kind)));
+  cached.forEach((entry, i) => {
+    if (entry.status === 'fulfilled' && entry.value) installData(i === 0 ? 'quests' : 'team', entry.value);
+  });
+  renderLibraryFilters();
+  const savedPlanner = readPlannerCache();
+  restorePlannerCache(savedPlanner);
+  const [savedId, savedPhase] = typeof savedPlanner.quest === 'string' ? savedPlanner.quest.split('/').map(Number) : [];
+  const savedQuest = byQuest.get(savedId);
+  if (savedQuest && repeatablePhase(savedQuest) === savedPhase) {
+    plannerKey = `${savedId}/${savedPhase}`;
+    presets.set(plannerKey, phasePreset(savedQuest, savedPhase));
+  } else {
+    plannerKey = 'custom';
+  }
+  openQuestProfile(plannerKey);
+  const savedRoute = /^#\/(?:quests|quest\/\d+|planner(?:\/\d+\/\d+)?)$/.test(savedPlanner.route) ? savedPlanner.route : '#/quests';
+  history.replaceState({bondEntry: true}, '', location.hash || savedRoute);
+  window.addEventListener('popstate', renderRoute);
+  refreshLibrary();
+  cacheReady = true;
+  renderRoute();
+  $('cost').max = catalog.maxCost;
+  $('version').textContent = `游戏资料 ${catalog.version}`;
+  updateRunButton();
 }
-openQuestProfile(plannerKey);
-const savedRoute = /^#\/(?:quests|quest\/\d+|planner(?:\/\d+\/\d+)?)$/.test(savedPlanner.route) ? savedPlanner.route : '#/quests';
-history.replaceState({bondEntry: true}, '', location.hash || savedRoute);
-window.addEventListener('popstate', renderRoute);
-refreshLibrary();
-cacheReady = true;
-renderRoute();
+initializeLibrary();

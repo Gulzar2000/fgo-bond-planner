@@ -44,6 +44,27 @@ body {
   justify-content: space-between;
 }
 
+.topbar { flex-wrap: wrap; }
+
+.header-data {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.header-data button {
+  padding: 5px 9px;
+  font-size: 13px;
+}
+
+.header-status {
+  color: #d2e3e5;
+  font-size: 13px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+
 .brand-mark {
   display: grid;
   place-items: center;
@@ -447,6 +468,7 @@ summary span {
 
 .stages {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
   margin-top: 12px;
 }
@@ -515,6 +537,34 @@ summary span {
   margin-top: 3px;
 }
 
+.stage-form {
+  display: block;
+  width: fit-content;
+  margin-top: 3px;
+  color: var(--accent-dark);
+  font-size: 12px;
+}
+
+.stage-coverage {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.stage-coverage-source {
+  display: block;
+  color: var(--muted);
+}
+
+.stage-coverage-form {
+  display: block;
+}
+
+.stage-form-locked {
+  color: #a32623;
+  font-weight: 700;
+}
+
 .stage-milestone {
   display: flex;
   align-items: baseline;
@@ -530,6 +580,7 @@ summary span {
 
 .stage table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 13px;
   margin-top: 6px;
@@ -540,6 +591,7 @@ summary span {
   padding: 6px;
   border-bottom: 1px solid #e5ecee;
   vertical-align: top;
+  overflow-wrap: anywhere;
 }
 
 .stage th {
@@ -547,9 +599,12 @@ summary span {
   font-weight: 600;
 }
 
+.stage th:first-child { width: 3.5rem; }
+.stage th:nth-child(2) { width: 44%; }
+.stage th:last-child { width: 7rem; }
+
 .stage td:last-child,.stage th:last-child {
   text-align: right;
-  white-space: nowrap;
 }
 
 .back-action {
@@ -796,9 +851,7 @@ summary span {
   .shell {
     width: calc(100% - 28px);
   }
-  .version {
-    display: none;
-  }
+  .version { font-size: 12px; }
 }
 
 @media(max-width:465px) {
@@ -822,4 +875,6 @@ summary span {
   .stage td,.stage th {
     padding-inline: 3px;
   }
+  .stage th:first-child { width: 2.5rem; }
+  .stage th:last-child { width: 4.4rem; }
 }

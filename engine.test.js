@@ -31,6 +31,19 @@ test('capture imports non-rounded account points and derives the unlocked level'
   assert.equal(JSON.stringify(parsed).includes('credential'), false);
 });
 
+test('low-memory search can still prove a small plan and never reuses the same owned CE twice', () => {
+  const data = catalog([person(1), person(2)], [card(11, [effect(200)]), card(12, [effect(500, 0, [9])])]);
+  const player = account([held(1), held(2)], [11, 12]);
+  const settings = config({memoryMode: 'low', runLimit: 1, quest: {ap: 40, bond: 100},
+    slots: [{servant: 1}, {servant: 2}]});
+  for (const exact of [false, true]) {
+    const result = plan(data, player, {...settings, exact});
+    assert.deepEqual(result.steps[0].gains, [[1, 120], [2, 120]]);
+    assert.equal(result.steps[0].cards.flat().filter(Boolean).length, 1);
+    if (exact) assert.equal(result.proven, true);
+  }
+});
+
 test('capture records the identity of owned CEs even if only non-MLB or in storage', () => {
   const fixture = {userSvtCollection: [{svtId: 1, status: 2, friendship: 0, friendshipRank: 0, friendshipExceedCount: 0}],
     userSvt: [{svtId: 1}, {svtId: 9000001, limitCount: 3}], userSvtStorage: [{svtId: 9000002, limitCount: 4}]};
@@ -572,6 +585,131 @@ test('the CN costume release flag governs the outfit trait even with a matching 
   assert.deepEqual(result.steps[0].gains, [[1, 150], [2, 100]]);
   const noRecipient = plan(data, player, {...settings, slots: [{servant: 2}]});
   assert.deepEqual(noRecipient.steps[0].cards, [[null, null]]);
+});
+
+test('both searches can use an unlocked ascension and costume for From NFF with Love', () => {
+  require('./catalog.js');
+  const game = globalThis.BOND_CATALOG;
+  const [scathach, kijo] = [301300, 703700].map((id) => game.servants.find((p) => p.id === id));
+  const ce = game.ces.find((c) => c.id === 9407480);
+  const data = catalog([scathach, kijo], [ce]);
+  const capture = (costumeIds, kijoLimit = 4) => ({
+    userSvtCollection: [scathach, kijo].map((p) => ({svtId: p.id, status: 2, maxLimitCount: 4,
+      friendship: 0, friendshipRank: 0, friendshipExceedCount: 0, costumeIds: p === scathach ? costumeIds : []})),
+    userSvt: [{svtId: scathach.id, dispLimitCount: 3}, {svtId: kijo.id, limitCount: kijoLimit, dispLimitCount: kijoLimit ? 3 : 1},
+      {svtId: ce.id, limitCount: 4}],
+  });
+  const settings = config({runLimit: 1, quest: {ap: 40, bond: 1000}, maxCost: 50,
+    slots: [{servant: scathach.id}, {servant: kijo.id}], switchExtraRuns: 0});
+  for (const exact of [false, true]) {
+    const result = plan(data, readCapture(capture([11]), data), {...settings, exact});
+    assert.deepEqual(result.steps[0].forms, [301330, 0]);
+    assert.deepEqual(result.steps[0].formLabels, ['穿刺兔女郎', '第 1 形象']);
+    assert.deepEqual(result.steps[0].gains, [[scathach.id, 1200], [kijo.id, 1200]]);
+  }
+  const unavailable = plan(data, readCapture(capture([], 0), data), settings);
+  assert.deepEqual(unavailable.steps[0].gains, [[scathach.id, 1000], [kijo.id, 1200]]);
+  assert.equal(unavailable.steps[0].formLabels[1], '第 1 形象');
+  assert.deepEqual(unavailable.steps[0].formCoverage.map((entries) => entries.flatMap(({forms}) => forms)),
+    [[{form: 301330, name: '穿刺兔女郎', unlocked: false}], [{form: 0, name: '第 1 形象', unlocked: true}]]);
+  assert.deepEqual(readCapture(capture('[11]'), data).servants[0].availableForms, [0, 2, 4, 301330]);
+
+  const atalante = game.servants.find((p) => p.id === 200500);
+  const covered = plan(catalog([atalante], [ce]), account([held(atalante.id)], [ce.id]), {
+    ...settings, slots: [{servant: atalante.id}],
+  }).steps[0];
+  assert.deepEqual(covered.gains, [[atalante.id, 1200]]);
+  assert.deepEqual(covered.formLabels, ['']);
+  assert.deepEqual(covered.formCoverage, [[]]);
+});
+
+test('CE coverage shows unlocked forms when possible and red candidates when none are unlocked', () => {
+  require('./catalog.js');
+  const game = globalThis.BOND_CATALOG;
+  const shiki = game.servants.find((p) => p.id === 102800);
+  const ce = game.ces.find((c) => c.id === 9407480);
+  const data = catalog([shiki, person(1, [2821])], [ce]);
+  const settings = config({runLimit: 1, quest: {ap: 40, bond: 1000}, maxCost: 50,
+    slots: [{servant: shiki.id}, {servant: 1}]});
+  const coverage = (outfits) => plan(data, account([
+    {...held(shiki.id), availableForms: [0, 2, 4, ...outfits]}, held(1),
+  ], [ce.id]), settings).steps[0].formCoverage[0][0].forms.map(({form, unlocked}) => [form, unlocked]);
+
+  assert.deepEqual(coverage([102850]), [[102850, true]]);
+  assert.deepEqual(coverage([102840, 102850]), [[102840, true], [102850, true]]);
+  assert.deepEqual(coverage([]), [[102830, false], [102840, false], [102850, false]]);
+});
+
+test('the 48 Fantasy Tree recollections fix Mash to Paladin and apply her team bond passive once', () => {
+  require('./catalog.js');
+  const game = globalThis.BOND_CATALOG;
+  const mash = game.servants.find((p) => p.id === 800100);
+  const data = catalog([mash, person(1)]);
+  const player = account([held(mash.id), held(1)]);
+  const stages = game.quests.filter((q) => q.mashPaladin);
+  assert.deepEqual(stages.map((q) => q.id).sort((a, b) => a - b), Array.from({length: 48}, (_, i) => 4000801 + i));
+  assert.ok(stages.every((q) => q.grand && q.grandMax === 5 && q.grandPositions.length === 6));
+  const quest = {...stages.find((q) => q.id === 4000806), bond: 100};
+  const settings = config({runLimit: 1, maxCost: 17, quest, slots: [{servant: mash.id}, {servant: 1}]});
+  const step = plan(data, player, settings).steps[0];
+  assert.equal(step.cost, 17);
+  assert.deepEqual(step.formLabels, ['圣骑士', '']);
+  assert.deepEqual(step.servantCosts, [16, 1]);
+  assert.deepEqual(step.gains, [[mash.id, 120], [1, 120]]);
+  assert.equal(step.mashStargazing, true);
+  assert.deepEqual(plan(data, player, {...settings, eventBonus: false}).steps[0].gains, [[mash.id, 100], [1, 100]]);
+  assert.equal(plan(data, player, {...settings, quest: {...quest, field: []}}).steps[0].mashStargazing, false);
+  const normalMash = plan(data, player, {...settings, quest: {...quest, mashPaladin: false},
+    slots: [{servant: 1}, {}, {}, {servant: mash.id}]}).steps[0];
+  assert.deepEqual(normalMash.gains, [[1, 120], [mash.id, 120]]);
+  assert.equal(normalMash.cost, 1);
+  const borrowed = plan(data, player, {...settings, slots: [{servant: 1}, {support: true, servant: mash.id}]}).steps[0];
+  assert.deepEqual(borrowed.gains, [[1, 100]]);
+  assert.throws(() => plan(data, player, {...settings, maxCost: 16}), /COST/);
+  assert.equal(plan(data, player, {...settings, quest: {bond: 100, ap: 40}}).steps[0].cost, 1);
+  const paladinOnly = {...settings, quest: {bond: 100, ap: 40, restrictions: [{type: 'individuality', range: 'equal', values: [2849]}]},
+    slots: [{servant: mash.id}]};
+  assert.equal(plan(data, account([{...held(mash.id), availableForms: [0, 2, 4, 800190]}]), paladinOnly).steps[0].cost, 16);
+});
+
+test('CN costumes enter planning at their release time and JP-only costumes stay hidden', (t) => {
+  const base = person(1);
+  const costumeId = 100130;
+  const jpOnlyId = 100140;
+  const openedAt = 1800000000;
+  const withCostumes = {...base, variants: {...base.variants,
+    [costumeId]: {cost: 1, traits: [99], name: '国服灵衣', costumeId: 11, cnOpensAt: openedAt},
+    [jpOnlyId]: {cost: 1, traits: [99], name: '日服灵衣', costumeId: 12, cnOpensAt: null},
+  }};
+  const ce = card(11, [effect(200, 0, [99])]);
+  const player = account([{...held(1), availableForms: [4, jpOnlyId]}, held(2)], [11]);
+  const data = catalog([withCostumes, person(2, [99])], [ce]);
+  const settings = config({runLimit: 1, quest: {ap: 40, bond: 100}, slots: [{servant: 1}, {servant: 2}]});
+  t.mock.timers.enable({apis: ['Date'], now: openedAt * 1000 - 1});
+  const before = plan(data, player, settings).steps[0];
+  assert.deepEqual(before.formCoverage, [[], []]);
+  assert.deepEqual(before.gains, [[1, 100], [2, 120]]);
+  t.mock.timers.setTime(openedAt * 1000);
+  const after = plan(data, player, settings).steps[0];
+  assert.deepEqual(after.formCoverage[0][0].forms, [{form: costumeId, name: '国服灵衣', unlocked: false}]);
+  assert.deepEqual(after.gains, before.gains);
+  player.servants[0].availableForms.push(costumeId);
+  assert.deepEqual(plan(data, player, settings).steps[0].gains, [[1, 120], [2, 120]]);
+});
+
+test('a recollection uses five owned Grand positions by default, excluding support', () => {
+  require('./catalog.js');
+  const stages = globalThis.BOND_CATALOG.quests;
+  const quest = stages.find((q) => q.id === 4000806);
+  const ids = [1, 2, 3, 4, 5];
+  const data = catalog(ids.map((id) => person(id)));
+  const player = account(ids.map((id) => ({...held(id), grand: true})));
+  const settings = config({quest, grandMax: undefined, runLimit: 1, exact: false,
+    slots: [{}, {}, {support: true, grand: true}, {}, {}, {}]});
+  const defaults = plan(data, player, settings).steps[0];
+  assert.deepEqual(defaults.grand, [0, 1, 2, 3, 4, 5]);
+  const customized = plan(data, player, {...settings, grandMax: 2}).steps[0];
+  assert.equal(customized.grand.filter((i) => i !== 2).length, 2);
 });
 
 test('a merged segment reports everyone who reached the planned goal in its rounds', () => {

@@ -1,7 +1,8 @@
 param(
     [string]$Sdk = "$env:USERPROFILE\AppData\Local\Android\sdk",
     [string]$BuildTools = '36.0.0',
-    [string]$Platform = 'android-35'
+    [string]$Platform = 'android-35',
+    [string]$Output = ''
 )
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -41,7 +42,7 @@ $archive = [IO.Compression.ZipFile]::Open("$work\base.apk", [IO.Compression.ZipA
 try {
     $compression = [IO.Compression.CompressionLevel]::Optimal
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$work\dex\classes.dex", 'classes.dex', $compression) | Out-Null
-    foreach ($file in @('index.html','style.css','catalog.js','quest-index.js','quest-classes.js','engine.js','app.js','quests.js','LICENSE')) {
+    foreach ($file in @('index.html','style.css','catalog.js','quest-index.js','quest-classes.js','engine.js','data-update.js','app.js','quests.js','LICENSE')) {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $project $file), "assets/$file", $compression) | Out-Null
     }
     foreach ($portrait in Get-ChildItem -LiteralPath (Join-Path $project 'portraits') -File -Filter '*.png') {
@@ -62,6 +63,6 @@ Invoke-Native "$tools\zipalign.exe" @('-P', '16', '-f', '4', "$work\base.apk", "
 Invoke-Native "$tools\apksigner.bat" @('sign', '--ks', $keyFile, '--ks-key-alias', 'bond-planner',
     '--ks-pass', "file:$passwordFile", '--v4-signing-enabled', 'false', '--out', "$work\signed.apk", "$work\aligned.apk")
 Invoke-Native "$tools\apksigner.bat" @('verify', '--verbose', "$work\signed.apk")
-$result = Join-Path $releases 'fgo-bond-planner.apk'
+$result = if ($Output) { [IO.Path]::GetFullPath($Output) } else { Join-Path $releases 'fgo-bond-planner.apk' }
 Copy-Item -LiteralPath "$work\signed.apk" -Destination $result -Force
 Get-Item -LiteralPath $result | Select-Object FullName,Length
