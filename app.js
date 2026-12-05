@@ -38,6 +38,7 @@ let accountDemo = false;
 let result = null;
 let showingFewer = false;
 let resultConfig = null;
+const currentStages = new WeakMap();
 let worker = null;
 
 function element(tag, text = '', className = '') {
@@ -1062,6 +1063,27 @@ function renderResult() {
   renderSelectedPlan(visiblePlan());
 }
 
+function stageValue(node, changed) {
+  if (changed) node.classList.add('stage-change');
+  return node;
+}
+
+function stageMilestones(step, lanternMode) {
+  const byLevel = new Map();
+  for (const {id, levels} of step.milestones) {
+    for (const level of levels) {
+      if (!byLevel.has(level)) byLevel.set(level, []);
+      byLevel.get(level).push(personName(id));
+    }
+  }
+  return [...byLevel].sort(([a], [b]) => a - b).map(([level, people]) => {
+    const label = level === resultConfig.level ? (lanternMode ? '本段达到羁绊上限' : '本段达标') : '本段升至';
+    const note = element('p', '', 'note stage-note stage-milestone');
+    note.append(element('strong', `${label} Lv.${level}`), document.createTextNode(people.join('、')));
+    return note;
+  });
+}
+
 function renderSelectedPlan(result) {
   const all = resultConfig.mode === 'all';
   const lanternMode = resultConfig.mode === 'lanterns';
@@ -1118,17 +1140,25 @@ function renderSelectedPlan(result) {
     if (!feedNotes.has(feed.filledAfter)) feedNotes.set(feed.filledAfter, []);
     feedNotes.get(feed.filledAfter).unshift(element('p', `${personName(feed.id)}刷满 Lv.${feed.level}，完成 1 个梦火`, 'note stage-note lantern-fill'));
   }
-  $('stages').replaceChildren(...(feedNotes.get(0) ?? []), ...result.steps.map((step, i) => {
+  let currentStage = currentStages.get(result);
+  const stages = result.steps.map((step, i) => {
     const start = runs + 1;
     runs += step.runs;
+    const previous = result.steps[i - 1];
     const detail = element('details', '', 'stage');
-    detail.open = i < 3;
+    detail.open = i < 3 || currentStage === i;
     const range = !step.runs ? '参考编成' : start === runs ? `第 ${fmt(start)} 局` : `第 ${fmt(start)}–${fmt(runs)} 局`;
     const label = element('summary', step.runs ? `${range}（共 ${fmt(step.runs)} 局）` : range);
-    if (resultConfig.formations?.length > 1) label.append(element('span', `编队 ${step.formationIndex + 1}`));
+    if (resultConfig.formations?.length > 1) label.append(stageValue(element('span', `编队 ${step.formationIndex + 1}`),
+      previous && previous.formationIndex !== step.formationIndex));
     const credited = step.gains.reduce((n, [, gain]) => n + gain, 0);
     label.append(element('span', step.fillOnly ? `COST ${step.cost} · 每局理论羁绊 ${fmt(step.rawBond)} 点`
-      : `COST ${step.cost} · ${fmt(credited)} 点${step.tea ? ' · 茶壶' : ''}`));
+      : `COST ${step.cost} · ${fmt(credited)} 点`));
+    if (step.tea || previous?.tea) label.append(stageValue(element('span', step.tea ? '茶壶' : '不使用茶壶'),
+      previous && previous.tea !== step.tea));
+    const currentLabel = element('span', '当前进度', 'stage-current-label');
+    currentLabel.hidden = true;
+    label.append(currentLabel);
     const table = element('table');
     const head = element('thead');
     const header = element('tr');
@@ -1136,43 +1166,74 @@ function renderSelectedPlan(result) {
     head.append(header);
     const body = element('tbody');
     const gains = new Map(step.gains);
-    step.members.forEach((id, pos) => {
+    const slotCount = Math.max(step.members.length, previous?.members.length ?? 0);
+    for (let pos = 0; pos < slotCount; pos++) {
+      const id = step.members[pos] ?? null;
       const isSupport = step.supportIndex === pos;
-      if (id == null && !isSupport) return;
+      const wasSupport = previous?.supportIndex === pos;
+      const priorId = previous?.members[pos] ?? null;
+      if (id == null && !isSupport && priorId == null && !wasSupport) continue;
       const row = element('tr');
-      const cards = step.cards[pos].flatMap((ce, index) => {
-        if (!ce) return [];
-        const effects = ceInfo.get(ce.id)?.variants[ce.level].support ?? [];
+      const cardCell = element('td');
+      for (let index = 0; index < 2; index++) {
+        const ce = step.cards[pos]?.[index];
+        const prior = previous?.cards[pos]?.[index];
+        if (!ce && !prior) continue;
+        const changed = previous && (ce?.id !== prior?.id || ce?.level !== prior?.level);
+        const effects = ce ? ceInfo.get(ce.id)?.variants[ce.level].support ?? [] : [];
         const rate = isSupport && effects.length && effects.every((e) => e.team && !e.event && !e.field?.length && !e.target?.length && !e.groups?.length && !e.wearer?.length && !e.wearerTrait)
           ? effects.reduce((total, effect) => total + effect.rate, 0) : 0;
-        return [`${index ? '冠位 · ' : ''}${ce.name}${variantText(ce.level)}${rate ? ` · 助战 +${rate / 10}%` : ''}`];
-      }).join(' / ');
-      const wearer = `${isSupport ? '助战' : personName(id)}${step.grand.includes(pos) ? '〔冠位〕' : ''}`;
+        const card = ce ? `${ce.name}${variantText(ce.level)}${rate ? ` · 助战 +${rate / 10}%` : ''}` : '—';
+        cardCell.append(stageValue(element('span', `${index ? '冠位 · ' : ''}${card}`, 'stage-card'), changed));
+      }
+      if (!cardCell.childNodes.length) cardCell.textContent = '—';
+      const grand = step.grand.includes(pos);
+      const wearer = `${isSupport ? '助战' : id == null ? '空位' : personName(id)}${grand ? '〔冠位〕' : ''}`;
       const nameCell = element('td');
+      const name = stageValue(element('span'), previous && (id !== priorId || isSupport !== wasSupport || grand !== previous.grand.includes(pos)));
       const icon = !isSupport && classImage(personInfo.get(id)?.classId, 'servant-class-icon');
-      if (icon) nameCell.append(icon);
-      nameCell.append(document.createTextNode(wearer));
-      row.append(element('td', String(pos + 1)), nameCell, element('td', cards || '—'),
+      if (icon) name.append(icon);
+      name.append(document.createTextNode(wearer));
+      nameCell.append(name);
+      row.append(element('td', String(pos + 1)), nameCell, cardCell,
         element('td', gains.has(id) ? `+${fmt(gains.get(id))}` : '—'));
       body.append(row);
-    });
+    }
     table.append(head, body);
     detail.append(label, table);
     if (step.bond15.length) {
       detail.append(element('p', `本段梦火的指引 +${step.bond15.length * 25}% · ${step.bond15.map(personName).join('、')}`, 'note stage-note'));
     }
-    if (step.reached.length) {
-      const reached = lanternMode ? '本段达到羁绊上限' : '本段达标';
-      detail.append(element('p', `${reached} Lv.${resultConfig.level} · ${step.reached.map(personName).join('、')}`, 'note stage-note'));
-    } else if (!lanternMode && step.runs) {
-      detail.append(element('p', '本段无新增达标', 'note stage-note'));
-    }
-    if (step.reached15.length && resultConfig.level !== 15) {
-      detail.append(element('p', `本段升至 Lv.15 · ${step.reached15.map(personName).join('、')}`, 'note stage-note'));
-    }
+    detail.append(...stageMilestones(step, lanternMode));
     if (step.runs && feedNotes.has(runs)) detail.append(...feedNotes.get(runs));
-    return detail;
-  }));
+    const mark = element('button', '标为当前进度', 'stage-mark');
+    mark.type = 'button';
+    if (step.runs) {
+      detail.append(mark);
+      mark.onclick = (event) => {
+        event.stopPropagation();
+        setCurrentStage(currentStage === i ? undefined : i);
+      };
+      detail.onclick = (event) => {
+        if (currentStage === i || window.getSelection()?.toString()) return;
+        if (detail.open && label.contains(event.target)) event.preventDefault();
+        setCurrentStage(i);
+      };
+    }
+    return {detail, mark, currentLabel};
+  });
+  function setCurrentStage(index) {
+    currentStage = index;
+    currentStages.set(result, index);
+    stages.forEach(({detail, mark, currentLabel}, i) => {
+      const selected = i === index;
+      detail.classList.toggle('stage-current', selected);
+      currentLabel.hidden = !selected;
+      mark.setAttribute('aria-pressed', String(selected));
+    });
+  }
+  setCurrentStage(currentStage);
+  $('stages').replaceChildren(...(feedNotes.get(0) ?? []), ...stages.map(({detail}) => detail));
   $('results-tab').disabled = false;
   showPlannerTab(true, true);
 }
@@ -1194,18 +1255,20 @@ function saveCsv() {
     const safe = /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
     return `"${safe.replaceAll('"', '""')}"`;
   };
-  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队']];
+  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队', '本段到达等级']];
   let end = 0;
   for (const step of result.steps) {
     const start = end + 1;
     end += step.runs;
     const gains = new Map(step.gains);
+    const milestones = new Map(step.milestones.map(({id, levels}) => [id, levels]));
     step.members.forEach((id, i) => {
       const isSupport = step.supportIndex === i;
       if (id == null && !isSupport) return;
       rows.push([step.runs ? start : '', step.runs ? end : '', i + 1, isSupport ? '助战' : personName(id), ...step.cards[i].map((ce) =>
         ce ? `${ce.name}${variantText(ce.level)}` : ''), gains.get(id) ?? 0, step.tea ? '使用' : '',
-        step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '', `编队 ${step.formationIndex + 1}`]);
+        step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '', `编队 ${step.formationIndex + 1}`,
+        (milestones.get(id) ?? []).map((level) => `Lv.${level}`).join(' / ')]);
     });
   }
   const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
@@ -1219,7 +1282,7 @@ function saveCsv() {
 function captureResult() {
   const snapshot = $('result').cloneNode(true);
   snapshot.classList.add('results-snapshot');
-  snapshot.querySelectorAll('[hidden], .result-export-actions, #export-status').forEach((node) => node.remove());
+  snapshot.querySelectorAll('[hidden], .result-export-actions, #export-status, .stage-mark').forEach((node) => node.remove());
   snapshot.querySelectorAll('details').forEach((node) => { node.open = true; });
   // SVG images cannot load external assets, and local file images cannot be read back from a canvas.
   snapshot.querySelectorAll('img').forEach((image) => image.replaceWith(element('span', image.alt, 'snapshot-class')));
@@ -1237,11 +1300,11 @@ function captureResult() {
     const originalElements = [snapshot, ...snapshot.querySelectorAll('*')];
     const copiedElements = [copy, ...copy.querySelectorAll('*')];
     const rules = new Map();
-    const properties = ['display', 'box-sizing', 'width', 'min-width', 'min-height', 'margin', 'padding',
-      'background-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-radius',
+    const properties = ['display', 'box-sizing', 'width', 'min-width', 'max-width', 'min-height', 'margin', 'padding',
+      'background-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-radius', 'box-shadow',
       'color', 'font-family', 'font-size', 'font-weight', 'font-variant-numeric', 'line-height',
       'text-align', 'white-space', 'vertical-align', 'overflow-wrap', 'border-collapse', 'list-style-type',
-      'grid-template-columns', 'gap', 'align-items', 'justify-content', 'justify-items'];
+      'grid-template-columns', 'flex-wrap', 'gap', 'align-items', 'justify-content', 'justify-items'];
     originalElements.forEach((node, i) => {
       const computed = getComputedStyle(node);
       const rule = properties.flatMap((property) => {

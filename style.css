@@ -458,12 +458,74 @@ summary span {
   background: white;
 }
 
+.stage-current {
+  border-color: #137a70;
+  box-shadow: inset 0 0 0 1px #137a70;
+}
+
 .stage summary {
   line-height: 1.65;
 }
 
 .stage summary span {
   margin-left: 8px;
+}
+
+.stage-change,
+.stage-current-label {
+  padding: 2px 5px;
+  border-radius: 5px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.stage-change {
+  background: #ffecb5;
+  color: #5b3a0a;
+}
+
+.stage-current-label {
+  background: #d4f0e8;
+  color: var(--accent-dark);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.stage-mark {
+  display: block;
+  margin: 9px 0 0 auto;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.stage-mark[aria-pressed="true"] {
+  color: var(--accent-dark);
+  border-color: #137a70;
+  background: #eef8f5;
+}
+
+.stage-card {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.stage-card + .stage-card {
+  margin-top: 3px;
+}
+
+.stage-milestone {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+
+.stage-milestone strong {
+  background: #e5f4ef;
+  border-radius: 5px;
+  padding: 1px 6px;
 }
 
 .stage table {

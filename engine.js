@@ -1440,6 +1440,26 @@ function createBondEngine() {
     return result.map(({key, ...row}) => row);
   }
 
+  function annotateMilestones(ctx, steps) {
+    const levels = [...new Set([ctx.config.level, 10, 11, 12, 13, 14, 15])].sort((a, b) => a - b);
+    const points = new Map(ctx.people.map((person) => [person.id, person.points]));
+    for (const step of steps) {
+      step.milestones = [];
+      for (const [id, gain] of step.gains) {
+        const person = ctx.people[ctx.personById.get(id)];
+        const before = points.get(id);
+        const after = before + gain;
+        points.set(id, after);
+        const reached = levels.filter((level) => {
+          const goal = threshold(person, level);
+          return level > person.rank && before < goal && goal <= after;
+        });
+        if (reached.length) step.milestones.push({id, levels: reached});
+      }
+    }
+    return steps;
+  }
+
   function templateBounds(ctx) {
     const lockedGear = (isSupport) => ctx.slots.filter((s) => Boolean(s.support) === isSupport)
       .flatMap((s) => [s.lock, s.rewardLock].filter(Boolean));
@@ -1937,7 +1957,7 @@ function createBondEngine() {
         return gap ? [{id: p.id, gap, lockedCap: (chosen.ranks?.[i] ?? p.maxRank) < config.level}] : [];
       });
       const splitAfter = new Set(chosen.feeds?.flatMap(({afterRun, filledAfter}) => filledAfter == null ? [afterRun] : [afterRun, filledAfter]));
-      return {...chosen, steps: mergeRows(chosen.steps, splitAfter), switches: countSwitches(chosen.steps),
+      return {...chosen, steps: annotateMilestones(ctx, mergeRows(chosen.steps, splitAfter)), switches: countSwitches(chosen.steps),
         ap: chosen.runs * ctx.quest.ap, limit: Number.isFinite(limit) ? limit : null,
         eligible: ctx.eligible.filter(Boolean).length, shortfalls, lanterns: ctx.people.filter((p) => p.lantern).length,
         proven: Boolean((exactResult && !exactResult.noGoalWithinBudget || reachedBound(chosen)) && !ctx.unsupported.length && !ctx.missingThresholds.length),

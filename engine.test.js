@@ -399,7 +399,21 @@ test('a mandatory manual lantern is fed only after capping, and the next stage f
   assert.equal(result.total, 110);
   assert.deepEqual(result.feeds, [{afterRun: 1, id: 1, level: 11, source: 'manual'}]);
   assert.deepEqual(result.steps.map(({runs}) => runs), [1, 10]);
+  assert.deepEqual(result.steps.map(({milestones}) => milestones), [[{id: 1, levels: [10]}], [{id: 1, levels: [11]}]]);
   assert.equal(result.lanternPlan.complete, true);
+});
+
+test('milestones include the scoring goal and every newly reached level 10 to 15 without feeding', () => {
+  const data = catalog([person(1), person(2), person(3)]);
+  const player = account([held(1, 899, 8), held(2, 1000, 10, 15), held(3, 1500, 15, 15)]);
+  const result = plan(data, player, config({level: 9, quest: {bond: 600, ap: 40},
+    slots: [{servant: 1}, {servant: 2, allowFixed15: true}, {servant: 3}]}));
+  assert.deepEqual(result.feeds ?? [], []);
+  assert.deepEqual(result.steps.flatMap(({milestones}) => milestones), [
+    {id: 1, levels: [9]}, {id: 2, levels: [11, 12, 13, 14, 15]},
+  ]);
+  const atTen = plan(catalog([person(1)]), account([held(1, 999, 9)]), config({slots: [{}]}));
+  assert.deepEqual(atTen.steps[0].milestones, [{id: 1, levels: [10]}]);
 });
 
 test('optional manual lanterns need not be fed in all-target mode after the original goal is met', () => {
