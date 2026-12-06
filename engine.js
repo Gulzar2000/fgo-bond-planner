@@ -503,7 +503,8 @@ function createBondEngine() {
     return {members: team, profiles, equipped, grand: gear.filter((slot) => slot.reward).map((slot) => slot.i),
       formationIndex: ctx.formationIndex, supportIndex: ctx.supportIndex, supportFront: ctx.supportFront,
       cost: state.cost, rates: state.rates, flats: state.flats, automaticGear,
-      filledServants: team.filter((member) => member != null).length, filledCEs: cards.filter(Boolean).length};
+      filledServants: team.filter((member) => member != null).length, filledCEs: cards.filter(Boolean).length,
+      servantCostRank: profiles.filter(Boolean).map((p) => p.cost).sort((a, b) => b - a)};
   }
 
   function scoreTeam(ctx, team, remaining) {
@@ -649,42 +650,211 @@ function createBondEngine() {
     return grand;
   }
 
+  function teamMetrics(ctx, candidate, remaining, scoreRoom, multiplier, fillOnly) {
+    let score = credits(candidate.members, candidate.raw, remaining, multiplier, scoreRoom);
+    if (ctx.lastTarget) {
+      const {member, tea} = ctx.lastTarget;
+      const perRun = candidate.raw[candidate.members.indexOf(member)];
+      if (!perRun) return null;
+      const unboosted = Math.ceil(scoreRoom[member] / perRun);
+      score = -Math.max(Math.ceil(unboosted / multiplier), unboosted - tea * (multiplier - 1));
+    }
+    const extra = fillOnly ? 0 : credits(candidate.members, candidate.raw, remaining, multiplier);
+    const earning = ctx.config.mode === 'all' && !fillOnly
+      ? candidate.members.filter((member, pos) => member != null && remaining[member] > 0 && candidate.raw[pos] > 0).length : 0;
+    return {score, earning, extra, rawSum: sum(candidate.raw)};
+  }
+
+  function metricsDiff(a, b) {
+    return a.score - b.score || a.earning - b.earning || a.extra - b.extra || a.rawSum - b.rawSum;
+  }
+
+  function fastSwapDraft(local, current, replacements, remaining) {
+    const nextMembers = [...current.members];
+    const nextProfiles = [...current.profiles];
+    let deltaCost = 0;
+    for (const [pos, memberIndex, profile] of replacements) {
+      if (current.grand.includes(pos) && !local.slots[pos].grand && !local.people[memberIndex].grand &&
+          current.equipped[pos][1]) {
+        return null;
+      }
+      deltaCost += profile.cost - (current.profiles[pos]?.cost ?? 0);
+      nextMembers[pos] = memberIndex;
+      nextProfiles[pos] = profile;
+    }
+    const rates = nextProfiles.map(() => 0);
+    const flats = nextProfiles.map(() => 0);
+    for (const [wIdx, slot] of local.slots.entries()) {
+      const wearer = nextProfiles[wIdx];
+      if (!wearer && !slot.support) continue;
+      const traits = wearer?.traits ?? noTraits;
+      for (const [tIdx, pair] of contribution(wearer?.effects ?? [], traits, nextProfiles, wIdx).entries()) {
+        rates[tIdx] += pair[0];
+        flats[tIdx] += pair[1];
+      }
+      for (const [, card] of current.equipped[wIdx].entries()) {
+        if (!card) continue;
+        for (const [tIdx, pair] of contribution(card.effects, traits, nextProfiles, wIdx).entries()) {
+          rates[tIdx] += pair[0];
+          flats[tIdx] += pair[1];
+        }
+      }
+    }
+    return scoreTeam(local, {
+      ...current,
+      members: nextMembers,
+      profiles: nextProfiles,
+      cost: current.cost + deltaCost,
+      rates,
+      flats,
+      filledServants: nextMembers.filter((member) => member != null).length,
+      servantCostRank: nextProfiles.filter(Boolean).map((p) => p.cost).sort((a, b) => b - a),
+    }, remaining);
+  }
+
+  function upgradeTeamCost(ctx, best, remaining, scoreRoom, multiplier, fillOnly) {
+    if (!best || ctx.skipCostUpgrade || best.cost >= ctx.config.maxCost) return best;
+    const template = ctx.templates[best.formationIndex];
+    const local = {...ctx, ...template};
+    const openPositions = local.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
+    if (!openPositions.length) return best;
+    let current = best;
+    let currentMetrics = teamMetrics(local, current, remaining, scoreRoom, multiplier, fillOnly);
+
+    const tryAccept = (nextMembers) => {
+      const full = optimizeGear(local, nextMembers, automaticGrandSlots(local, nextMembers), remaining, scoreRoom, multiplier, fillOnly);
+      if (!full) return false;
+      const metrics = teamMetrics(local, full, remaining, scoreRoom, multiplier, fillOnly);
+      if (!metrics) return false;
+      const diff = metricsDiff(metrics, currentMetrics);
+      if (diff > 0 || diff === 0 && compareFill(full, current) > 0) {
+        current = full;
+        currentMetrics = metrics;
+        return true;
+      }
+      return false;
+    };
+
+    const availablePool = (used) => ctx.people
+      .map((person, i) => ({person, i}))
+      .filter(({i}) => !used.has(i) && local.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]))
+      .sort((a, b) => b.person.cost - a.person.cost || a.person.id - b.person.id);
+
+    // Pass 1: single-slot cost/rarity upgrades while keeping efficiency >= current
+    let improved = true;
+    while (improved && current.cost < ctx.config.maxCost) {
+      improved = false;
+      const spare = ctx.config.maxCost - current.cost;
+      const used = new Set(current.members.filter((m) => m != null));
+      const pool = availablePool(used);
+      const positions = [...openPositions].sort((a, b) => (current.profiles[a]?.cost ?? -1) - (current.profiles[b]?.cost ?? -1));
+      for (const pos of positions) {
+        const curCost = current.profiles[pos]?.cost ?? 0;
+        for (const {person, i} of pool) {
+          if (person.cost <= curCost) break;
+          if (person.cost - curCost > spare) continue;
+          for (const profile of person.profiles) {
+            if (profile.cost <= curCost || profile.cost - curCost > spare) continue;
+            const draft = fastSwapDraft(local, current, [[pos, i, profile]], remaining);
+            const metrics = draft && teamMetrics(local, draft, remaining, scoreRoom, multiplier, fillOnly);
+            if (!metrics) continue;
+            const diff = metricsDiff(metrics, currentMetrics);
+            if ((diff > 0 || diff === 0 && compareFill(draft, current) > 0) && tryAccept(draft.members)) {
+              improved = true;
+              break;
+            }
+          }
+          if (improved) break;
+        }
+        if (improved) break;
+      }
+    }
+
+    // Pass 2: two-slot cost/rarity rebalancing (e.g. [7, 7] -> [12, 4], or [12, 7] -> [16, 3])
+    if (openPositions.length >= 2) {
+      let pairImproved = true;
+      while (pairImproved) {
+        pairImproved = false;
+        const spare = ctx.config.maxCost - current.cost;
+        const used = new Set(current.members.filter((m) => m != null));
+        const pool = availablePool(used);
+        if (pool.length < 2) break;
+        const maxPoolCost = pool[0].person.cost;
+        let checks = 0;
+        for (let aIdx = 0; aIdx < openPositions.length && !pairImproved && checks < 1500; aIdx++) {
+          for (let bIdx = aIdx + 1; bIdx < openPositions.length && !pairImproved && checks < 1500; bIdx++) {
+            const posA = openPositions[aIdx];
+            const posB = openPositions[bIdx];
+            const costA = current.profiles[posA]?.cost ?? 0;
+            const costB = current.profiles[posB]?.cost ?? 0;
+            const curPairCost = costA + costB;
+            const pairCap = curPairCost + spare;
+            const curHigh = Math.max(costA, costB);
+            for (const candA of pool) {
+              if (candA.person.cost + maxPoolCost < curPairCost) break;
+              if (candA.person.cost > pairCap) continue;
+              const profileA = candA.person.profiles[0];
+              if (!profileA) continue;
+              for (const candB of pool) {
+                if (candB.i === candA.i) continue;
+                const nextPairCost = profileA.cost + candB.person.cost;
+                if (nextPairCost < curPairCost) break;
+                if (nextPairCost > pairCap) continue;
+                if (nextPairCost === curPairCost && Math.max(profileA.cost, candB.person.cost) <= curHigh) continue;
+                const profileB = candB.person.profiles[0];
+                if (!profileB || profileA.cost + profileB.cost > pairCap) continue;
+                checks++;
+                if (checks > 1500) break;
+                const draft = fastSwapDraft(local, current, [[posA, candA.i, profileA], [posB, candB.i, profileB]], remaining);
+                const metrics = draft && teamMetrics(local, draft, remaining, scoreRoom, multiplier, fillOnly);
+                if (!metrics) continue;
+                const diff = metricsDiff(metrics, currentMetrics);
+                if ((diff > 0 || diff === 0 && compareFill(draft, current) > 0) && tryAccept(draft.members)) {
+                  pairImproved = true;
+                  break;
+                }
+              }
+              if (pairImproved || checks >= 1500) break;
+            }
+          }
+        }
+      }
+    }
+    return current;
+  }
+
   function selectTeam(ctx, remaining, scoreRoom, multiplier, fillOnly = false) {
     let best = null;
-    let bestScore = 0;
-    let bestExtra = 0;
-    let bestEarning = 0;
-    const preferEarning = ctx.config.mode === 'all' && !fillOnly;
+    let bestMetrics = null;
     for (const template of ctx.templates) {
       const local = {...ctx, ...template};
       for (const team of teamTemplates(local, remaining, scoreRoom, fillOnly)) {
         const grand = automaticGrandSlots(local, team);
         const candidate = optimizeGear(local, team, grand, remaining, scoreRoom, multiplier, fillOnly);
         if (!candidate) continue;
-        let score = credits(team, candidate.raw, remaining, multiplier, scoreRoom);
-        if (ctx.lastTarget) {
-          const {member, tea} = ctx.lastTarget;
-          const perRun = candidate.raw[team.indexOf(member)];
-          if (!perRun) continue;
-          const unboosted = Math.ceil(scoreRoom[member] / perRun);
-          score = -Math.max(Math.ceil(unboosted / multiplier), unboosted - tea * (multiplier - 1));
-        }
-        const extra = fillOnly ? 0 : credits(team, candidate.raw, remaining, multiplier);
-        const earning = preferEarning ? team.filter((member, pos) => member != null && remaining[member] > 0 && candidate.raw[pos] > 0).length : 0;
-        if (!best || (score - bestScore || earning - bestEarning || extra - bestExtra ||
-            sum(candidate.raw) - sum(best.raw) || compareFill(candidate, best)) > 0) {
+        const metrics = teamMetrics(local, candidate, remaining, scoreRoom, multiplier, fillOnly);
+        if (!metrics) continue;
+        const diff = bestMetrics ? metricsDiff(metrics, bestMetrics) : 1;
+        if (!best || diff > 0 || diff === 0 && compareFill(candidate, best) > 0) {
           best = candidate;
-          bestScore = score;
-          bestExtra = extra;
-          bestEarning = earning;
+          bestMetrics = metrics;
         }
       }
     }
-    return best;
+    return upgradeTeamCost(ctx, best, remaining, scoreRoom, multiplier, fillOnly);
+  }
+
+  function compareRarity(a, b) {
+    const ar = a.servantCostRank ?? [];
+    const br = b.servantCostRank ?? [];
+    for (let i = 0; i < ar.length && i < br.length; i++) {
+      if (ar[i] !== br[i]) return ar[i] - br[i];
+    }
+    return 0;
   }
 
   function compareFill(a, b) {
-    return a.filledServants - b.filledServants || a.filledCEs - b.filledCEs || a.cost - b.cost;
+    return a.filledServants - b.filledServants || a.filledCEs - b.filledCEs || a.cost - b.cost || compareRarity(a, b);
   }
 
   function play(ctx, team, remaining, multiplier, repeats) {
@@ -1739,7 +1909,10 @@ function createBondEngine() {
         const priority = prioritizeBond15 ? (nextCap - person.points) / ctx.autoLanternPace[i]
           : demand / (strategy.pace?.[i] ?? 1) / affinity / (1 + (person.locked ? strategy.locked : 0)) * (neededForGoal ? 0.01 : 1)
             / (person.maxRank + assigned === 14 ? strategy.bond15 : 1);
-        if (rank > highestRank || priority < lowest) { chosen = i; highestRank = rank; lowest = priority; }
+        if (rank > highestRank || priority < lowest ||
+            ((strategy.pace || ctx.autoLanternPace) && priority === lowest && person.cost > (ctx.people[chosen]?.cost ?? -1))) {
+          chosen = i; highestRank = rank; lowest = priority;
+        }
       }
       if (chosen < 0) break;
       automatic[chosen]++;
@@ -1780,7 +1953,10 @@ function createBondEngine() {
         const affinity = strategy.template?.eligible[i] ? 2 : 1;
         const priority = ctx.autoLanternPace ? gap / ctx.autoLanternPace[i]
           : gap / (strategy.pace?.[i] ?? 1) / affinity / (1 + (person.locked ? strategy.locked : 0)) / (next === 15 ? strategy.bond15 : 1);
-        if (priority < best) { chosen = i; best = priority; }
+        if (priority < best ||
+            ((strategy.pace || ctx.autoLanternPace) && priority === best && person.cost > (ctx.people[chosen]?.cost ?? -1))) {
+          chosen = i; best = priority;
+        }
       }
       if (chosen < 0) break;
       goals[chosen] = threshold(ctx.people[chosen], ++levels[chosen]) - ctx.people[chosen].points;
@@ -1948,14 +2124,15 @@ function createBondEngine() {
         const compulsory = missingUses(b) - missingUses(a) || missing(b) - missing(a);
         if (compulsory) return compulsory;
       }
-      if (countMode) return a.lanternPlan.complete ? b.runs - a.runs || a.total - b.total
-        : a.lanternPlan.filled - b.lanternPlan.filled || b.lanternPlan.targetGap - a.lanternPlan.targetGap || b.runs - a.runs;
+      const planCost = (choice) => sum(choice.steps.map((step) => (step.runs || 1) * step.cost));
+      if (countMode) return a.lanternPlan.complete ? b.runs - a.runs || a.total - b.total || planCost(a) - planCost(b)
+        : a.lanternPlan.filled - b.lanternPlan.filled || b.lanternPlan.targetGap - a.lanternPlan.targetGap || b.runs - a.runs || planCost(a) - planCost(b);
       if (ctx.config.mode === 'all') {
         const rest = (choice) => sum(ctx.targets.map((goal, i) => Math.max(0, goal - gained(choice.ctx, choice.remaining, i))));
         const gap = rest(b) - rest(a);
-        if (gap || !rest(a)) return gap || b.runs - a.runs;
+        if (gap || !rest(a)) return gap || b.runs - a.runs || planCost(a) - planCost(b);
       }
-      return a.total - b.total || b.runs - a.runs;
+      return a.total - b.total || b.runs - a.runs || planCost(a) - planCost(b);
     }
     function allocate(strategy, maxUnused) {
       const allocation = lanternAllocation(ctx, selected, budget, strategy);
@@ -2002,7 +2179,7 @@ function createBondEngine() {
       const pace = ctx.people.map((person, i) => {
         if (Date.now() >= stop || !ctx.eligible[i] || person.maxRank < 10 || person.maxRank >= 15 || firstAllocation.manual[i]) return 1;
         const room = ctx.people.map((_, j) => i === j ? Number.MAX_SAFE_INTEGER : 0);
-        const team = selectTeam(ctx, ctx.initial, room, 1);
+        const team = selectTeam({...ctx, skipCostUpgrade: true}, ctx.initial, room, 1);
         return Math.max(1, team?.raw[team.members.indexOf(i)] ?? 0);
       });
       const recipients = firstAllocation.automatic.flatMap((count, i) => count ? [i] : []).slice(0, 5);
@@ -2106,7 +2283,9 @@ function createBondEngine() {
       result = checked && !checked.noGoalWithinBudget ? checked : first;
       if ((!checked || checked.noGoalWithinBudget) && !reachedBound(result) && !result.segmentLimitReached) {
         const gap = (choice) => sum(ctx.targets.map((target, i) => Math.max(0, target - gained(ctx, choice.remaining, i))));
-        const compare = (candidate, best) => (all ? gap(best) - gap(candidate) : candidate.total - best.total) || best.runs - candidate.runs;
+        const planCost = (choice) => sum(choice.steps.map((step) => (step.runs || 1) * step.cost));
+        const compare = (candidate, best) => (all ? gap(best) - gap(candidate) : candidate.total - best.total) ||
+          best.runs - candidate.runs || planCost(candidate) - planCost(best);
         if (result.steps.length) result = searchRotations(ctx, result, compare, reachedBound, progress);
         if (all && ctx.memory !== memoryLimits.low && !checked?.noGoalWithinBudget &&
             Number.isFinite(ctx.maxRuns) && bounds.lowerBound <= ctx.maxRuns && !completed(ctx, result)) {

@@ -854,31 +854,47 @@ function ceDescription(ce, level, support = false) {
   return `${targeted ? '定向' : '通用'} · ${text.length ? `${support ? '助战 ' : ''}${text.join(' / ')}` : '无羁绊加成'}${support ? '' : ` · COST ${ce.cost}`}${outfit ? ' · 灵衣按简中服实装计算' : ''}`;
 }
 
-function renderExclusions() {
+const exclusionRows = new Map();
+
+function renderExclusions(preserveScroll = false) {
+  const container = $('exclusions');
+  const scrollTop = preserveScroll ? container.scrollTop : 0;
+  const active = container.contains(document.activeElement) && document.activeElement.matches(':focus-visible')
+    ? document.activeElement : null;
   const query = $('filter-query').value.trim().toLowerCase();
-  const list = (account?.servants ?? []).map((person) => ({id: person.id, name: personInfo.get(person.id).name,
-    detail: `Lv.${person.rank}/${person.maxRank} · ${fmt(person.points)} 点`}));
-  const rows = [];
-  for (const entry of list) {
-    if (!`${entry.name} ${entry.id} ${entry.detail}`.toLowerCase().includes(query)) continue;
-    const label = element('label', '', 'check filter-row');
-    const checkbox = element('input');
-    checkbox.type = 'checkbox';
-    checkbox.checked = excludedServants.has(entry.id);
-    checkbox.addEventListener('change', () => {
-      if (checkbox.checked) excludedServants.add(entry.id);
-      else excludedServants.delete(entry.id);
-      updateExclusionCount();
-      renderLanternSettings();
-      clearResult();
-      savePlannerCache();
-    });
+  const list = (account?.servants ?? [])
+    .map((person) => ({id: person.id, name: personInfo.get(person.id).name,
+      detail: `Lv.${person.rank}/${person.maxRank} · ${fmt(person.points)} 点`}))
+    .filter((entry) => `${entry.name} ${entry.id} ${entry.detail}`.toLowerCase().includes(query))
+    .sort((a, b) => Number(excludedServants.has(b.id)) - Number(excludedServants.has(a.id)));
+  const rows = list.map((entry) => {
+    let label = exclusionRows.get(entry.id);
     const text = element('span', entry.name);
     text.append(element('small', entry.detail));
-    label.append(checkbox, text, cardPortrait(`portraits/svt-${entry.id}.png`));
-    rows.push(label);
-  }
-  $('exclusions').replaceChildren(...(rows.length ? rows : [element('p', '暂无匹配项目。', 'note')]));
+    if (!label) {
+      label = element('label', '', 'check filter-row');
+      const checkbox = element('input');
+      checkbox.type = 'checkbox';
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) excludedServants.add(entry.id);
+        else excludedServants.delete(entry.id);
+        updateExclusionCount();
+        renderExclusions(true);
+        renderLanternSettings();
+        clearResult();
+        savePlannerCache();
+      });
+      label.append(checkbox, text, cardPortrait(`portraits/svt-${entry.id}.png`));
+      exclusionRows.set(entry.id, label);
+    } else {
+      label.children[1].replaceWith(text);
+    }
+    label.firstElementChild.checked = excludedServants.has(entry.id);
+    return label;
+  });
+  container.replaceChildren(...(rows.length ? rows : [element('p', '暂无匹配项目。', 'note')]));
+  if (active?.isConnected) active.focus({preventScroll: true});
+  container.scrollTop = scrollTop;
 }
 
 function updateExclusionCount() {

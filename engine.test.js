@@ -186,7 +186,7 @@ test('fixed-budget rotations explore stronger plans while completing a specified
     manualLanterns: [{id: 1, maxLevel: 11, mustFinish: true}]}), ({rotationSearch}) => phases.push(rotationSearch));
   assert.ok(phases.includes('lanterns'));
   assert.equal(result.runs, 13);
-  assert.equal(result.total, 4068);
+  assert.equal(result.total, 4221);
   assert.equal(result.lanternPlan.complete, true);
   assert.deepEqual(result.feeds, [{id: 1, afterRun: 1, level: 11, source: 'manual'}]);
   assert.ok(result.steps.every(({cost, members}) => cost <= 34 && members[0] === 1));
@@ -972,4 +972,60 @@ test('a locked normal servant stays normal and a forbidden Grand lock is rejecte
   assert.throws(() => plan(data, user, config({...settings, slots: [{servant: 1, grand: true}]})), /不支持冠位/);
   const result = plan(data, user, config({...settings, quest: {...settings.quest, grandPositions: [1]}, slots: [{servant: 1}]}));
   assert.deepEqual(result.steps[0].grand, []);
+});
+
+test('equal-efficiency teams prefer fuller COST first, then higher-star servants', () => {
+  const servants = [
+    {...person(1), variants: {4: {cost: 3, traits: []}}},
+    {...person(2), variants: {4: {cost: 7, traits: []}}},
+    {...person(3), variants: {4: {cost: 12, traits: []}}},
+    {...person(4), variants: {4: {cost: 12, traits: []}}},
+    {...person(5), variants: {4: {cost: 16, traits: []}}},
+  ];
+  const player = account(servants.map((s) => held(s.id, 1000, 10)));
+  // With 2 open slots and maxCost 24: [12, 12] = 24 beats [16, 7] = 23 (fuller COST wins)
+  const fullerCost = plan(catalog(servants), player, config({
+    mode: 'all', level: 1, maxCost: 24, exact: false, quest: {bond: 100, ap: 40}, slots: [{}, {}],
+  }));
+  assert.equal(fullerCost.steps[0].cost, 24);
+  assert.deepEqual(fullerCost.steps[0].servantCosts, [12, 12]);
+
+  // With 2 open slots and maxCost 19: [16, 3] = 19 beats [12, 7] = 19 (higher rarity wins on equal COST)
+  const noFourPair = account([held(1, 1000, 10), held(2, 1000, 10), held(3, 1000, 10), held(5, 1000, 10)]);
+  const higherRarity = plan(catalog(servants), noFourPair, config({
+    mode: 'all', level: 1, maxCost: 19, exact: false, quest: {bond: 100, ap: 40}, slots: [{}, {}],
+  }));
+  assert.equal(higherRarity.steps[0].cost, 19);
+  assert.deepEqual([...higherRarity.steps[0].servantCosts].sort((a, b) => b - a), [16, 3]);
+});
+
+test('two-slot rebalancing fills spare COST without reducing bond efficiency', () => {
+  const servants = [
+    {...person(1), variants: {4: {cost: 7, traits: [100]}}},
+    {...person(2), variants: {4: {cost: 7, traits: [100]}}},
+    {...person(3), variants: {4: {cost: 7, traits: [100]}}},
+    {...person(4), variants: {4: {cost: 12, traits: [100]}}},
+    {...person(5), variants: {4: {cost: 4, traits: [100]}}},
+  ];
+  const ces = [{...card(11, [effect(200, 0, [100])]), cost: 0}];
+  const player = account(servants.map((s) => held(s.id, 1000, 10)), [11]);
+  // 3 slots with maxCost 23: [7, 7, 7] = 21 can rebalance to [12, 7, 4] = 23 with identical rawBond
+  const result = plan(catalog(servants, ces), player, config({
+    mode: 'all', level: 1, maxCost: 23, exact: false, quest: {bond: 100, ap: 40}, slots: [{}, {}, {}],
+  }));
+  assert.equal(result.steps[0].cost, 23);
+  assert.deepEqual([...result.steps[0].servantCosts].sort((a, b) => b - a), [12, 7, 4]);
+});
+
+test('auto dreamfire prefers higher-star servant when per-run bond rate is identical', () => {
+  const servants = [
+    {...person(1), variants: {4: {cost: 3, traits: []}}},
+    {...person(2), variants: {4: {cost: 16, traits: []}}},
+  ];
+  const player = account([held(1, 1000, 10, 10), held(2, 1000, 10, 10)]);
+  const result = plan(catalog(servants), player, config({
+    mode: 'runs', level: 10, runLimit: 5, autoLanterns: 1, maxCost: 20, exact: false,
+    quest: {bond: 100, ap: 40}, slots: [{}],
+  }));
+  assert.equal(result.feeds[0].id, 2);
 });
