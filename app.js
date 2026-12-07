@@ -20,7 +20,7 @@ function installTeamData(pack) {
     rateCap: pack.rateCap, maxCost: pack.maxCost, version: pack.version});
   initialQuestFields.cost = String(pack.maxCost);
 }
-const blankSlot = () => ({servant: null, ce: '', grand: false, rewardCe: '', support: false});
+const blankSlot = () => ({servant: null, form: null, ce: '', grand: false, rewardCe: '', support: false});
 let locked = Array.from({length: 6}, blankSlot);
 let formations = [{locked}];
 let activeFormation = 0;
@@ -210,6 +210,7 @@ function openQuestProfile(key) {
     locked: Array.from({length: 6}, (_, i) => {
       const item = draft.locked[i] ?? {};
       return {servant: personInfo.has(item.servant) ? item.servant : null,
+        form: Number.isSafeInteger(item.form) ? item.form : null,
         support: Boolean(item.support), ce: ceExists(item.ce) ? item.ce : '',
         grand: Boolean(item.grand), rewardCe: ceExists(item.rewardCe) ? item.rewardCe : ''};
     }),
@@ -512,7 +513,7 @@ function pickServant(slot, index) {
     }))
     .map((person) => createEntry(person, captured.get(person.id) ?? manualPeople.get(person.id)));
   const save = (id) => {
-    if (slot.servant !== id) { slot.grand = false; slot.rewardCe = ''; }
+    if (slot.servant !== id) { slot.form = null; slot.grand = false; slot.rewardCe = ''; }
     slot.servant = id;
     updateSlot();
   };
@@ -761,11 +762,47 @@ function renderLanternSettings() {
   }));
 }
 
+function formSelector(slot, index, forms) {
+  const selector = element('div', '', 'slot-form');
+  selector.setAttribute('role', 'group');
+  selector.setAttribute('aria-label', `第 ${index + 1} 位 · 战斗形象`);
+  const formText = ({name, cost}) => slot.servant === 800100 ? `${name} · COST ${cost}` : name;
+  if (forms[0].forced) {
+    selector.append(element('span', `${formText(forms[0])}（固定）`));
+    return selector;
+  }
+  const choices = [{form: null, label: '自动选择形象'}, ...forms.map((form) => ({form: form.form, label: formText(form)}))];
+  const selected = choices.findIndex(({form}) => form === slot.form);
+  const value = element('span', choices[selected].label);
+  const arrow = (direction, symbol, label) => {
+    const button = element('button', symbol);
+    button.id = `slot-form-${index}-${direction}`;
+    button.type = 'button';
+    button.setAttribute('aria-label', `${label}战斗形象，当前：${value.textContent}`);
+    button.onclick = () => {
+      slot.form = choices[(selected + direction + choices.length) % choices.length].form;
+      updateSlot();
+      $(button.id)?.focus();
+    };
+    return button;
+  };
+  selector.append(arrow(-1, '‹', '上一个'), value, arrow(1, '›', '下一个'));
+  return selector;
+}
+
 function renderSlots() {
   const size = Number($('size').value);
   const supportPos = Number($('support').value);
   const allowedGear = (list) => new Set(list.map(({ce, level}) => `${ce.id}:${level}`));
-  const ownKeys = allowedGear(anyOwnCards());
+  const own = anyOwnCards();
+  const ownKeys = allowedGear(own);
+  const quest = ceQuest();
+  const effects = own.flatMap(({ce, level}) => [
+    ...engine.ceEffectsForQuest(ce, level, quest),
+    ...engine.ceEffectsForQuest(ce, level, quest, true),
+  ]);
+  const captured = new Map((account?.servants ?? []).map((person) => [person.id, person]));
+  const formsById = new Map();
   const drafts = formationDrafts();
   const supportKeys = drafts.some(({support}) => support > 0) ? allowedGear(supportCards()) : new Set();
   for (const draft of drafts) for (let i = 0; i < draft.size; i++) {
@@ -773,6 +810,12 @@ function renderSlots() {
     const isSupport = i + 1 === draft.support;
     if (!crownAllowed(i)) { slot.grand = false; slot.rewardCe = ''; }
     if (Boolean(slot.support) !== isSupport) { slot.ce = ''; slot.grand = false; slot.rewardCe = ''; }
+    if (!isSupport && slot.servant) {
+      const person = captured.get(slot.servant) ?? manualPeople.get(slot.servant);
+      if (!formsById.has(slot.servant)) formsById.set(slot.servant,
+        person ? engine.manualFormChoices(quest, personInfo.get(slot.servant), person, effects) : []);
+      if (!formsById.get(slot.servant).some(({form, forced}) => !forced && form === slot.form)) slot.form = null;
+    }
     const allowed = isSupport ? supportKeys : ownKeys;
     for (const field of ['ce', 'rewardCe']) {
       if (slot[field] && !otherCEByKey.has(slot[field]) && !allowed.has(slot[field])) slot[field] = '';
@@ -818,6 +861,8 @@ function renderSlots() {
       row.append(crown);
     }
     if (!isSupport && slot.servant) {
+      const forms = formsById.get(slot.servant);
+      if (forms.length > 1 || forms[0]?.forced || (forms.length && slot.form != null)) row.append(formSelector(slot, i, forms));
       const label = element('label', '', 'check slot-bond15');
       const toggle = element('input');
       toggle.type = 'checkbox';
@@ -918,6 +963,7 @@ function acceptAccount(parsed, demo = false) {
   for (const {locked} of formations) for (const slot of locked) {
     if (slot.servant && !importedIds.has(slot.servant) && !manualPeople.has(slot.servant)) {
       slot.servant = null;
+      slot.form = null;
       slot.grand = false;
       slot.rewardCe = '';
     }
@@ -975,7 +1021,7 @@ function configFromForm() {
   const templates = formationDrafts().map(({locked, size, support}) => locked.slice(0, size).map((slot, i) => {
     const isSupport = i + 1 === support;
     const grand = slot.grand && crownAllowed(i);
-    return {support: isSupport, servant: isSupport ? null : slot.servant, ce: slot.ce || null, grand,
+    return {support: isSupport, servant: isSupport ? null : slot.servant, form: isSupport ? null : slot.form, ce: slot.ce || null, grand,
       rewardCe: grand ? slot.rewardCe || null : null, allowFixed15: !isSupport && fixed15Ids.has(slot.servant)};
   }));
   return {

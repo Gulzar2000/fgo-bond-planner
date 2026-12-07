@@ -778,6 +778,20 @@ summary span {
 }
 
 .slot-note { margin-top: 9px; }
+.slot-form {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-dark);
+  background: #e9f1f0;
+  border-radius: 6px;
+  text-align: center;
+}
+.slot-form button { min-width: 40px; min-height: 36px; padding: 0 8px; font-size: 20px; }
+.slot-form span { padding: 4px 2px; }
+.slot-form span:only-child { grid-column: 1 / -1; }
 .slot-bond15 { grid-column: 2 / -1; margin: 1px 0 4px; font-weight: 500; }
 
 #card-picker {

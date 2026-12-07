@@ -3,7 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {readCapture, readCaptureText, plan, groupCEs, ceEffectsForQuest} = require('./engine.js')();
+const {readCapture, readCaptureText, plan, groupCEs, ceEffectsForQuest, manualFormChoices} = require('./engine.js')();
 
 const growth = Array.from({length: 16}, (_, i) => (i + 1) * 100);
 const person = (id, traits = []) => ({id, no: id, name: `从者 ${id}`, growth, variants: {4: {cost: 1, traits}}});
@@ -640,6 +640,27 @@ test('CE coverage shows unlocked forms when possible and red candidates when non
   assert.deepEqual(coverage([]), [[102830, false], [102840, false], [102850, false]]);
 });
 
+test('a manually selected form is kept in either search even when another form earns more bond', () => {
+  const servant = {...person(1), variants: {0: {cost: 1, traits: []}, 2: {cost: 1, traits: []}, 4: {cost: 1, traits: [99]}}};
+  const ce = card(11, [effect(200, 0, [99])]);
+  const data = catalog([servant], [ce]);
+  const player = account([held(1)], [ce.id]);
+  const quest = {ap: 40, bond: 100};
+  assert.deepEqual(manualFormChoices(quest, servant, held(1), ceEffectsForQuest(ce, 1, quest)).map(({form}) => form), [0, 2, 4]);
+  assert.deepEqual(manualFormChoices(quest, servant, held(1), []), []);
+  for (const exact of [false, true]) {
+    const settings = config({quest, exact, runLimit: 1, switchExtraRuns: 0, slots: [{servant: 1, form: 0}]});
+    const pinned = plan(data, player, settings).steps[0];
+    assert.deepEqual(pinned.forms, [0]);
+    assert.deepEqual(pinned.formLabels, ['第 1 形象']);
+    assert.deepEqual(pinned.gains, [[1, 100]]);
+    const automatic = plan(data, player, {...settings, slots: [{servant: 1}]}).steps[0];
+    assert.deepEqual(automatic.gains, [[1, 120]]);
+  }
+  const lockedForm = account([{...held(1), ascension: 0, availableForms: [0]}], [ce.id]);
+  assert.throws(() => plan(data, lockedForm, config({slots: [{servant: 1, form: 4}]})), /战斗形象不可用/);
+});
+
 test('the 48 Fantasy Tree recollections fix Mash to Paladin and apply her team bond passive once', () => {
   require('./catalog.js');
   const game = globalThis.BOND_CATALOG;
@@ -667,6 +688,20 @@ test('the 48 Fantasy Tree recollections fix Mash to Paladin and apply her team b
   assert.deepEqual(borrowed.gains, [[1, 100]]);
   assert.throws(() => plan(data, player, {...settings, maxCost: 16}), /COST/);
   assert.equal(plan(data, player, {...settings, quest: {bond: 100, ap: 40}}).steps[0].cost, 1);
+  const ordinary = {bond: 100, ap: 40};
+  assert.deepEqual(manualFormChoices(ordinary, mash, held(mash.id), []).map(({cost}) => cost), [0, 16]);
+  assert.deepEqual(manualFormChoices(quest, mash, held(mash.id), []).map(({cost}) => cost), [16]);
+  for (const exact of [false, true]) {
+    const forms = [{servant: mash.id, form: 800190}, {}];
+    const paladin = plan(data, player, {...settings, quest: ordinary, exact, slots: forms}).steps[0];
+    assert.deepEqual(paladin.servantCosts, [16, 1]);
+    assert.equal(paladin.cost, 17);
+    assert.throws(() => plan(data, player, {...settings, quest: ordinary, exact, maxCost: 15, slots: forms}), /COST/);
+    const normal = plan(data, player, {...settings, quest: ordinary, exact, slots: [{servant: mash.id, form: 0}]}).steps[0];
+    assert.deepEqual(normal.servantCosts, [0]);
+    const forced = plan(data, player, {...settings, exact, slots: [{servant: mash.id, form: 0}]}).steps[0];
+    assert.deepEqual(forced.servantCosts, [16]);
+  }
   const paladinOnly = {...settings, quest: {bond: 100, ap: 40, restrictions: [{type: 'individuality', range: 'equal', values: [2849]}]},
     slots: [{servant: mash.id}]};
   assert.equal(plan(data, account([{...held(mash.id), availableForms: [0, 2, 4, 800190]}]), paladinOnly).steps[0].cost, 16);

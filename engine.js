@@ -179,29 +179,44 @@ function createBondEngine() {
       ...Object.keys(person.variants).map(Number).filter((form) => form > 4 && !person.variants[form].storyOnly)])];
     return forms.filter((form) => {
       const variant = person.variants[form];
-      return variant && (form <= 4 || costumeReleasedInCn(variant, now));
+      return variant && (forced || form <= 4 || costumeReleasedInCn(variant, now));
     }).flatMap((form) => {
       const traits = deploymentTraits(person, form, quest);
       return allowsTraits(quest, person, traits)
-        ? [{form, name: formName(person, form), traits, cost: person.variants[form].cost, forced, unlocked: forced || available.has(form)}] : [];
+        ? [{form, name: formName(person, form), traits, cost: person.variants[form].cost, forced, unlocked: forced || available.has(form),
+          manual: person.id === mashId && form === paladinForm}] : [];
     });
   }
 
   const canDeploy = (quest, person, row) => battleForms(quest, person, row).some((form) => form.unlocked);
 
-  function battleProfiles(quest, person, forms, relevantEffects, eventBonus) {
+  function battleProfiles(quest, person, forms, relevantEffects, eventBonus, distinguishCosts = false) {
     const profiles = new Map();
     const eventEffects = eventBonus ? (quest.eventEffects?.[person.id] ?? []).filter((effect) => fieldMatches(effect, quest)) : [];
     const hasStargazing = (e) => e.team && e.rate === stargazingRate && e.field?.includes(stargazingField);
     const coverage = (traits) => relevantEffects.map((e) => `${Number(wearerMatches(e, traits))}${Number(targetMatches(e, traits))}`).join('');
-    for (const variant of forms.filter((form) => form.unlocked)) {
+    for (const variant of forms) {
       const effects = eventEffects.filter((effect) => wearerMatches(effect, variant.traits));
-      const signature = `${coverage(variant.traits)}|${effectKey(effects)}`;
+      const signature = `${coverage(variant.traits)}|${effectKey(effects)}${distinguishCosts ? `|${variant.cost}` : ''}`;
       const previous = profiles.get(signature);
       if (!previous || variant.cost < previous.cost) profiles.set(signature, {...variant, effects, stargazing: person.id === mashId && effects.some(hasStargazing)});
     }
     return [...profiles.values()];
   }
+
+  function manualFormChoices(quest, person, row, effects) {
+    const forms = battleForms(quest, person, row).filter((form) => form.unlocked || form.manual)
+      .sort((a, b) => a.cost - b.cost || a.form - b.form);
+    if (forms.length < 2) return forms;
+    const context = {...quest, fieldSet: new Set(quest.field ?? [])};
+    const relevantEffects = effects.concat(Object.values(quest.eventEffects ?? {}).flat()
+      .filter((effect) => fieldMatches(effect, context)));
+    const different = battleProfiles(context, person, forms, relevantEffects, true, true);
+    if (person.id === mashId) return different;
+    return different.length > 1 ? forms : [];
+  }
+
+  const profilesAt = (slot, person) => slot.formProfile ? [slot.formProfile] : person.profiles;
 
   function effectKey(effects) {
     return JSON.stringify(effects.map((e) => [e.team, e.rate, e.flat, e.wearerTrait ?? 0,
@@ -314,8 +329,9 @@ function createBondEngine() {
       const locked = lockedIds.has(row.id);
       if (!locked && excludedServants.has(row.id)) continue;
       const formOptions = battleForms(quest, base, row, now);
-      const profiles = battleProfiles(quest, base, formOptions, relevantEffects, config.eventBonus);
-      if (!profiles.length) {
+      const profiles = battleProfiles(quest, base, formOptions.filter((form) => form.unlocked), relevantEffects, config.eventBonus);
+      if (!profiles.length && !templates.some(({slots}) => slots.some((slot) => slot.servant === row.id &&
+          formOptions.some((form) => form.manual && form.form === slot.form)))) {
         if (locked) throw formationError(templates.findIndex((template) => template.locked.has(row.id)),
           `${base.name} 不符合该关卡的${quest.classLabel ? `编成限制（限 ${quest.classLabel}）` : '编成限制'}。`);
         continue;
@@ -346,7 +362,14 @@ function createBondEngine() {
         if (slot.servant) {
           const person = people[personById.get(slot.servant)];
           if (!person) throw error('锁定从者当前不可上阵。');
-          fixedCost += person.cost;
+          if (slot.form != null && !(quest.mashPaladin && person.id === mashId)) {
+            const form = person.formOptions.find((option) => option.form === slot.form && (option.unlocked || option.manual));
+            if (!form) throw error(`第 ${slot.index + 1} 位的战斗形象不可用。`);
+            [slot.formProfile] = battleProfiles(quest, person, [form], relevantEffects, config.eventBonus);
+          }
+          const cost = slot.formProfile?.cost ?? person.cost;
+          if (!Number.isFinite(cost)) throw error('锁定从者当前不可上阵。');
+          fixedCost += cost;
         }
         for (const [field, key, reward] of [['lock', slot.ce, false], ['rewardLock', slot.rewardCe, true]]) {
           if (!key) continue;
@@ -368,6 +391,7 @@ function createBondEngine() {
       const hasOpenSlot = slots.some((slot) => !slot.support && !slot.servant);
       template.eligible = people.map((p) => locked.has(p.id) ||
         hasOpenSlot && !excludedServants.has(p.id) && p.cost + fixedCost <= maxCost);
+      template.fixedCost = fixedCost;
     }
     const eligible = people.map((_, i) => templates.some((template) => template.eligible[i]));
     const initial = people.map((p, i) => eligible[i] ? p.room : 0);
@@ -448,7 +472,7 @@ function createBondEngine() {
       return;
     }
     const member = team[pos];
-    for (const profile of member == null ? [null] : ctx.people[member].profiles) {
+    for (const profile of member == null ? [null] : profilesAt(ctx.slots[pos], ctx.people[member])) {
       const nextCost = cost + (profile?.cost ?? 0) + (ctx.slots[pos].support ? 0 : ctx.slots[pos].lock?.cost ?? 0);
       if (nextCost > ctx.config.maxCost) continue;
       selected[pos] = profile;
@@ -585,7 +609,7 @@ function createBondEngine() {
     if (!open.length) return [fixed];
     const pool = ctx.people.map((person, i) => ({person, i}))
       .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]));
-    const fixedCost = sum(ctx.slots.map((s, i) => (fixed[i] == null ? 0 : ctx.people[fixed[i]].cost) + (s.support ? 0 : s.lock?.cost ?? 0)));
+    const fixedCost = ctx.fixedCost;
     const groups = [...ctx.ownGroups, ...ctx.supportGroups];
     const estimates = new Map(pool.map(({person, i}) => {
       const estimate = estimateBondPerRun(person, ctx.quest.bond, groups);
@@ -901,11 +925,12 @@ function createBondEngine() {
           const add = (matches, role) => {
             const forms = options.filter(matches);
             if (!forms.length || forms.length === options.length) return;
-            const unlocked = forms.filter((form) => form.unlocked);
+            const isUnlocked = (form) => form.unlocked || (form.manual && form.form === team.profiles[pos]?.form);
+            const unlocked = forms.filter(isUnlocked);
             const shown = unlocked.length ? unlocked : forms;
             const key = `${role}:${shown.map((v) => v.form).join(',')}`;
             distinct.set(key, {card: card.name, level: card.level, role,
-              forms: shown.map(({form, name, unlocked}) => ({form, name, unlocked}))});
+              forms: shown.map((form) => ({form: form.form, name: form.name, unlocked: isUnlocked(form)}))});
           };
           for (const effect of effects) {
             if (!effect.team && pos !== wearer) continue;
@@ -946,7 +971,8 @@ function createBondEngine() {
         if (!profile) return '';
         const person = ctx.people[team.members[i]];
         const selectedCost = person.variants[person.ascension]?.cost;
-        return profile.forced || formCoverage[i].length || (person.id === mashId && profile.cost > 0) ||
+        const fixedForm = ctx.templates[team.formationIndex].slots[i].formProfile;
+        return fixedForm || profile.forced || formCoverage[i].length || (person.id === mashId && profile.cost > 0) ||
           (selectedCost != null && selectedCost !== profile.cost) ? profile.name : '';
       }),
       formCoverage,
@@ -1042,7 +1068,8 @@ function createBondEngine() {
   function loadSavedFormation(ctx, row) {
     ctx = {...ctx, ...ctx.templates[row.formationIndex]};
     const members = row.members.map((id) => ctx.personById.get(id) ?? null);
-    const profiles = members.map((member, i) => member == null ? null : ctx.people[member].profiles.find((p) => p.form === row.forms[i]));
+    const profiles = members.map((member, i) => member == null ? null :
+      profilesAt(ctx.slots[i], ctx.people[member]).find((p) => p.form === row.forms[i]));
     if (profiles.includes(undefined)) return null;
     const {gear, base, cost} = buildLoadout(ctx, profiles, new Set(row.grand));
     let state = {cost, rates: base.map(([rate]) => rate), flats: base.map(([, flat]) => flat), choices: []};
@@ -1815,11 +1842,12 @@ function createBondEngine() {
     const supportCount = supportSlot ? 1 + Number(Boolean(supportSlot.grand)) : 0;
     const frontBase = Math.floor(ctx.quest.bond * (ctx.config.frontBonus ? 1240 : 1000) / 1000);
     const maxBond15 = Math.min(ctx.ownSlots, ctx.people.filter((person, i) => ctx.eligible[i] && person.bond15Gap <= ctx.initial[i]).length);
-    const event = ctx.people.flatMap((person) => person.profiles);
+    const fixedProfiles = new Map(ctx.slots.filter((slot) => slot.formProfile).map((slot) => [slot.servant, [slot.formProfile]]));
+    const event = ctx.people.flatMap((person) => fixedProfiles.get(person.id) ?? person.profiles);
     const maxima = ctx.people.map((person, i) => {
       if (!ctx.eligible[i] || ctx.initial[i] === 0 || ctx.quest.noBattle || ctx.quest.bond === 0) return 0;
       const custom = (choices, kind) => Math.max(0, ...choices.map((choice) =>
-        Math.max(...person.profiles.map((profile) =>
+        Math.max(...(fixedProfiles.get(person.id) ?? person.profiles).map((profile) =>
           sum(choice.effects.filter((e) => targetMatches(e, profile.traits)).map((e) => Math.max(0, e[kind])))))));
       const upper = (kind) => (ctx.ownSlots + rewardCount) * custom(equipped, kind) +
         supportCount * custom(support, kind) + ctx.ownSlots * custom(event, kind);
@@ -2334,7 +2362,8 @@ function createBondEngine() {
     return output;
   }
 
-  return {readCapture, readCaptureText, plan, groupCEs, canDeploy, unlockedForms, costumeReleasedInCn, isSelectableCE, ceEffectsForQuest, otherCEs};
+  return {readCapture, readCaptureText, plan, groupCEs, canDeploy, manualFormChoices, unlockedForms, costumeReleasedInCn, isSelectableCE,
+    ceEffectsForQuest, otherCEs};
 }
 
 if (typeof module !== 'undefined') module.exports = createBondEngine;
