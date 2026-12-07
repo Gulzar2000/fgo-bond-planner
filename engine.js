@@ -398,7 +398,7 @@ function createBondEngine() {
     const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
     const memory = Object.hasOwn(memoryLimits, config.memoryMode) ? memoryLimits[config.memoryMode] : memoryLimits.normal;
     return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax, memory,
-      supportGroups, missingThresholds, unsupported, catchUpGoals};
+      ownMap, supportMap, supportGroups, missingThresholds, unsupported, catchUpGoals};
   }
 
   function contribution(effects, wearer, recipients, wearerIndex) {
@@ -951,9 +951,21 @@ function createBondEngine() {
     return coverage;
   }
 
+  function rowFormDetails(ctx, team, cards) {
+    const formCoverage = formationCoverage(ctx, team, cards);
+    const formLabels = team.profiles.map((profile, i) => {
+      if (!profile) return '';
+      const person = ctx.people[team.members[i]];
+      const selectedCost = person.variants[person.ascension]?.cost;
+      const fixedForm = ctx.templates[team.formationIndex].slots[i].formProfile;
+      return fixedForm || profile.forced || formCoverage[i].length || (person.id === mashId && profile.cost > 0) ||
+        (selectedCost != null && selectedCost !== profile.cost) ? profile.name : '';
+    });
+    return {formCoverage, formLabels};
+  }
+
   function rowFor(ctx, team, played, before, runs, tea) {
     const equipment = rowEquipment(ctx, team);
-    const formCoverage = formationCoverage(ctx, team, equipment.cards);
     const reached = [];
     const reached15 = [];
     for (const member of team.members) {
@@ -967,15 +979,7 @@ function createBondEngine() {
     return {runs, tea, ...equipment, gains: played.gains, grand: team.grand, reached, reached15, rawBond: sum(team.raw),
       formationIndex: team.formationIndex, supportIndex: team.supportIndex,
       forms: team.profiles.map((profile) => profile?.form ?? null),
-      formLabels: team.profiles.map((profile, i) => {
-        if (!profile) return '';
-        const person = ctx.people[team.members[i]];
-        const selectedCost = person.variants[person.ascension]?.cost;
-        const fixedForm = ctx.templates[team.formationIndex].slots[i].formProfile;
-        return fixedForm || profile.forced || formCoverage[i].length || (person.id === mashId && profile.cost > 0) ||
-          (selectedCost != null && selectedCost !== profile.cost) ? profile.name : '';
-      }),
-      formCoverage,
+      ...rowFormDetails(ctx, team, equipment.cards),
       servantCosts: team.profiles.map((profile) => profile?.cost ?? null),
       mashStargazing: team.profiles.some((profile) => profile?.stargazing),
       bond15: team.bond15.map((i) => ctx.people[i].id),
@@ -1061,15 +1065,161 @@ function createBondEngine() {
     return switches;
   }
 
+  function bestSlotAssignment(slots, keys, previous, next, keyAt, canMove) {
+    const neighbors = [previous, next].map((step) => slots.map((i) =>
+      !step || step.supportIndex === i ? undefined : keyAt(step, i)));
+    const weight = slots.length + 1;
+    const scores = keys.map((key, source) => slots.map((_, target) => {
+      if (!canMove(source, target)) return -Infinity;
+      const before = Number(neighbors[0][target] === key);
+      const after = Number(neighbors[1][target] === key);
+      // Prefer fewer changes across both transitions, then favor the preceding row and the original slot.
+      return ((before + after) * weight + before) * weight + Number(target === source);
+    }));
+    const full = (1 << slots.length) - 1;
+    const best = Array(full + 1);
+    const choices = Array(full);
+    best[full] = 0;
+    function assign(target, used) {
+      if (best[used] !== undefined) return best[used];
+      let score = -Infinity;
+      for (const [source, options] of scores.entries()) {
+        const bit = 1 << source;
+        if (used & bit || options[target] === -Infinity) continue;
+        const value = options[target] + assign(target + 1, used | bit);
+        if (value <= score) continue;
+        choices[used] = source;
+        score = value;
+      }
+      return best[used] = score;
+    }
+    assign(0, 0);
+    let used = 0;
+    return slots.map(() => {
+      const source = choices[used];
+      used |= 1 << source;
+      return source;
+    });
+  }
+
+  function alignCardSlots(ctx, cards, profiles, slots, column, previous, next) {
+    if (slots.length < 2 || !slots.some((i) => cards[i][column])) return;
+    const selected = slots.map((i) => cards[i][column]);
+    const keyOf = (card) => card ? ceKey(card) : null;
+    const keys = selected.map(keyOf);
+    const vectors = selected.map((card, source) => {
+      const effects = card ? ctx.ownMap.get(keys[source]).effects : [];
+      return slots.map((i) => JSON.stringify(contribution(effects, profiles[i].traits, profiles, i)));
+    });
+    const assignment = bestSlotAssignment(slots, keys, previous, next, (step, i) => keyOf(step.cards[i]?.[column]),
+      (source, target) => vectors[source][target] === vectors[source][source]);
+    assignment.forEach((source, target) => { cards[slots[target]][column] = selected[source]; });
+  }
+
+  function rearSlotOrder(ctx, row, templates, previous, next) {
+    const order = row.members.map((_, i) => i);
+    const slots = order.filter((i) => i >= 3 && templates.every(({slots}) => {
+      const slot = slots[i];
+      return slot && !slot.support && !slot.servant && !slot.lock && !slot.rewardLock;
+    }));
+    if (slots.length < 2) return order;
+    const assignment = bestSlotAssignment(slots, slots.map((i) => row.members[i]), previous, next,
+      (step, i) => step.members[i] ?? null,
+      (source, target) => !row.grand.includes(slots[source]) || grandAllowed(ctx, slots[target]));
+    assignment.forEach((source, target) => { order[slots[target]] = slots[source]; });
+    return order;
+  }
+
+  function reorderRearSlots(row, order) {
+    // Move the servant, battle form and equipment together. Rear slots all have the same base bond.
+    const from = row.members.map((_, i) => order[i] ?? i);
+    return {...row, members: from.map((i) => row.members[i]), forms: from.map((i) => row.forms[i]),
+      cards: from.map((i) => row.cards[i]), servantCosts: from.map((i) => row.servantCosts[i]),
+      grand: from.flatMap((source, pos) => row.grand.includes(source) ? [pos] : [])};
+  }
+
+  function replayRowEquipment(ctx, row) {
+    const {members, profiles} = rowProfiles(ctx, row);
+    const rates = members.map(() => 0);
+    const flats = members.map(() => 0);
+    let cost = sum(profiles.map((profile) => profile?.cost ?? 0));
+    function addEffects(effects, i) {
+      contribution(effects, profiles[i]?.traits ?? noTraits, profiles, i).forEach(([rate, flat], pos) => {
+        rates[pos] += rate;
+        flats[pos] += flat;
+      });
+    }
+    const equipped = row.cards.map((pair, i) => {
+      addEffects(profiles[i]?.effects ?? [], i);
+      const support = i === row.supportIndex;
+      const pool = support ? ctx.supportMap : ctx.ownMap;
+      return pair.map((card, column) => {
+        if (!card) return null;
+        const item = otherCEByKey.get(ceKey(card)) ?? pool.get(ceKey(card));
+        addEffects(item.effects, i);
+        if (!support && !column) cost += item.cost;
+        return item;
+      });
+    });
+    const raw = resultFor(ctx, members, rates, flats, row.bond15.length * bond15Rate, row.supportIndex >= 0 && row.supportIndex < 3);
+    const bond = new Map(members.flatMap((member, i) => member == null ? [] : [[member, raw[i]]]));
+    return {cost, bond, team: {members, profiles, equipped, formationIndex: row.formationIndex}};
+  }
+
+  function alignFormations(ctx, steps) {
+    if (steps.length < 2) return steps;
+    const aligned = [...steps];
+    const keys = steps.map(formationKey);
+    for (let start = 0; start < steps.length;) {
+      // Keep adjacent rows of the same formation together, even across tea or formation templates.
+      let end = start + 1;
+      while (keys[end] === keys[start]) end++;
+      const templates = [...new Set(steps.slice(start, end).map((step) => ctx.templates[step.formationIndex]))];
+      const previous = aligned[start - 1], next = steps[end];
+      const order = rearSlotOrder(ctx, steps[start], templates, previous, next);
+      const moved = order.some((source, target) => source !== target);
+      const row = moved ? reorderRearSlots(steps[start], order) : steps[start];
+      const {profiles} = rowProfiles(ctx, row);
+      const cards = row.cards.map((pair) => [...pair]);
+      for (const column of [0, 1]) {
+        const lock = column ? 'rewardLock' : 'lock';
+        const slots = row.members.flatMap((id, i) => id != null && (!column || row.grand.includes(i)) &&
+          templates.every((template) => !template.slots[i][lock]) ? [i] : []);
+        alignCardSlots(ctx, cards, profiles, slots, column, previous, next);
+      }
+      if (moved || cards.some((pair, i) => pair.some((card, column) => card !== row.cards[i][column]))) {
+        const block = [];
+        for (let i = start; i < end; i++) {
+          const original = moved ? reorderRearSlots(steps[i], order) : steps[i];
+          const updated = {...original, cards: original.cards.map((pair, pos) => cards[pos] ?? pair)};
+          const before = replayRowEquipment(ctx, steps[i]);
+          const after = replayRowEquipment(ctx, updated);
+          if (after.cost !== updated.cost || before.bond.size !== after.bond.size || sum([...after.bond.values()]) !== updated.rawBond ||
+              [...before.bond].some(([member, bond]) => after.bond.get(member) !== bond)) break;
+          block.push({...updated, ...rowFormDetails(ctx, after.team, updated.cards)});
+        }
+        if (block.length === end - start) block.forEach((row, i) => { aligned[start + i] = row; });
+      }
+      start = end;
+    }
+    return aligned;
+  }
+
   function completed(ctx, result) {
     return (ctx.rotationGoals ?? ctx.targets).every((target, i) => target <= gained(ctx, result.remaining, i));
   }
 
-  function loadSavedFormation(ctx, row) {
-    ctx = {...ctx, ...ctx.templates[row.formationIndex]};
+  function rowProfiles(ctx, row) {
+    const {slots} = ctx.templates[row.formationIndex];
     const members = row.members.map((id) => ctx.personById.get(id) ?? null);
     const profiles = members.map((member, i) => member == null ? null :
-      profilesAt(ctx.slots[i], ctx.people[member]).find((p) => p.form === row.forms[i]));
+      profilesAt(slots[i], ctx.people[member]).find((p) => p.form === row.forms[i]));
+    return {members, profiles};
+  }
+
+  function loadSavedFormation(ctx, row) {
+    ctx = {...ctx, ...ctx.templates[row.formationIndex]};
+    const {members, profiles} = rowProfiles(ctx, row);
     if (profiles.includes(undefined)) return null;
     const {gear, base, cost} = buildLoadout(ctx, profiles, new Set(row.grand));
     let state = {cost, rates: base.map(([rate]) => rate), flats: base.map(([, flat]) => flat), choices: []};
@@ -1615,11 +1765,12 @@ function createBondEngine() {
     const deadline = Date.now() + 6000;
     function accept(candidate) {
       if (candidate.runs > ceiling || !completed(rotation, candidate)) return false;
-      const switches = countSwitches(candidate.steps);
+      const steps = alignFormations(rotation, candidate.steps);
+      const switches = countSwitches(steps);
       const previous = search.alternative;
       if (baselineComplete && switches >= baselineSwitches || previous && (switches > previous.switches ||
           switches === previous.switches && candidate.runs >= previous.runs)) return false;
-      const {steps, runs, total, remaining, stalled} = candidate;
+      const {runs, total, remaining, stalled} = candidate;
       search.alternative = {steps, runs, total, remaining, stalled, switches};
       return true;
     }
@@ -2269,11 +2420,12 @@ function createBondEngine() {
       if (Date.now() >= deadline) break;
       const candidate = runLanternPlan(rotation, null, deadline, block);
       if (!candidate.lanternPlan.complete || !completed(rotation, candidate)) continue;
-      const switches = countSwitches(candidate.steps);
+      const steps = alignFormations(rotation, candidate.steps);
+      const switches = countSwitches(steps);
       const previous = search.alternative;
       if ((alreadyComplete && switches >= baselineSwitches) || previous &&
           (switches > previous.switches || switches === previous.switches && candidate.runs >= previous.runs)) continue;
-      search.alternative = {...candidate, switches};
+      search.alternative = {...candidate, steps, switches};
       if (!switches) { search.provenSwitches = true; break; }
     }
     return search;
@@ -2353,6 +2505,7 @@ function createBondEngine() {
         noGoalWithinBudget: Boolean(exactResult?.noGoalWithinBudget && !ctx.unsupported.length && !ctx.missingThresholds.length),
         unsupported: ctx.unsupported, missingThresholds: ctx.missingThresholds, bounds};
     }
+    result.steps = alignFormations(ctx, result.steps);
     const output = finish(result, checked);
     if (config.switchExtraRuns != null) {
       const search = lanternMode ? lanternSwitchSearch(ctx, result, config.switchExtraRuns, progress)

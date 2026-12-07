@@ -95,6 +95,83 @@ test('locked alternatives share progress, budget and CE copies, and can prove a 
   assert.equal(result.switchSearch.provenSwitches, true);
 });
 
+test('a rotation keeps movable team CEs in the same slots in both searches', () => {
+  const data = catalog([1, 2, 3, 4].map((id) => person(id)), [card(11, [effect(100)]), card(12, [effect(200)])]);
+  const player = account([held(1, 100), held(2, 100), held(3), held(4)], [11, 12]);
+  for (const reward of [false, true]) {
+    const field = reward ? 'rewardCe' : 'ce';
+    const slot = (servant, locked) => ({servant, ...(reward ? {grand: true, ce: '-1:0'} : {}), ...locked});
+    const formations = [
+      [slot(1, {[field]: '11:1'}), slot(2, {[field]: '12:1'}), {servant: 3, ce: '-1:0'}],
+      [slot(1), slot(2), {servant: 4, ce: '-1:0'}],
+    ];
+    for (const exact of [false, true]) {
+      const result = plan(data, player, config({mode: 'all', level: 1, exact, formations,
+        quest: {bond: 100, ap: 40, grand: reward}, grandMax: reward ? 2 : 0, apBudget: 80, switchExtraRuns: 0}));
+      assert.equal(result.runs, 2);
+      assert.equal(result.switches, 1);
+      assert.equal(result.switchSearch.baselineSwitches, 1);
+      assert.equal(result.total, 200);
+      for (const [i, step] of result.steps.entries()) {
+        assert.equal(step.rawBond, 390);
+        assert.deepEqual(step.gains, [[step.formationIndex + 3, 100]]);
+        assert.equal(step.cost, 6);
+        assert.deepEqual(step.cards.slice(0, 2).map((pair) => pair[Number(reward)].id), [11, 12], `stage ${i + 1}`);
+      }
+    }
+  }
+});
+
+test('a rotation keeps wearer-dependent bonuses even when this requires moving CEs', () => {
+  const data = catalog([1, 2, 3, 4].map((id) => person(id, [id])), [
+    card(11, [effect(100), {...effect(100), wearer: [2]}]),
+    card(12, [effect(200), {...effect(200), wearer: [1]}]),
+  ]);
+  const player = account([held(1, 100), held(2, 100), held(3), held(4)], [11, 12]);
+  const formations = [
+    [{servant: 1, ce: '11:1'}, {servant: 2, ce: '12:1'}, {servant: 3, ce: '-1:0'}],
+    [{servant: 1}, {servant: 2}, {servant: 4, ce: '-1:0'}],
+  ];
+  const result = plan(data, player, config({mode: 'all', level: 1, exact: false, formations,
+    quest: {bond: 100, ap: 40}, apBudget: 80}));
+  assert.deepEqual(result.steps.map((step) => [step.formationIndex, step.rawBond, step.cards.slice(0, 2).map(([ce]) => ce.id)]), [
+    [1, 480, [12, 11]], [0, 390, [11, 12]],
+  ]);
+});
+
+test('a rotation keeps rear servants in place with their personal CEs and retains front-row bond', () => {
+  const servants = [1, 2, 3, 4, 5, 7].map((id) => person(id, [id]));
+  const personal = {...effect(200), team: false, wearer: [5]};
+  const formations = [
+    [{servant: 1}, {servant: 2}, {servant: 3}, {servant: 5}, {servant: 4}, {support: true}],
+    [{servant: 7}, {servant: 2}, {servant: 3}, {}, {}, {support: true}],
+  ];
+  for (const ces of [[], [card(11, [personal])]]) for (const exact of [false, true]) {
+    const player = account([held(1, 85), held(2, 200), held(3, 200), held(4, 50), held(5, 50), held(7, 85)],
+      ces.map((ce) => ce.id));
+    const result = plan(catalog(servants, ces), player, config({mode: 'all', level: 2, exact, formations,
+      quest: {bond: 100, ap: 40}, frontBonus: true, apBudget: 80, switchExtraRuns: 0}));
+    assert.equal(result.runs, 2);
+    assert.equal(result.switches, 1);
+    assert.equal(result.total, 530);
+    assert.equal(result.shortfalls.length, 0);
+    const firstGains = new Map(result.steps[0].gains);
+    const lastGains = new Map(result.steps[1].gains);
+    assert.equal(firstGains.get(4), 100);
+    assert.equal(lastGains.get(4), 50);
+    assert.equal(firstGains.get(5), ces.length ? 120 : 100);
+    assert.equal(lastGains.get(5), ces.length ? 30 : 50);
+    const steps = [...result.steps].sort((a, b) => a.formationIndex - b.formationIndex);
+    assert.deepEqual(steps.map((row) => row.members), [[1, 2, 3, 5, 4, null], [7, 2, 3, 5, 4, null]]);
+    for (const row of steps) {
+      assert.equal(row.supportIndex, 5);
+      assert.equal(row.rawBond, ces.length ? 580 : 560);
+      assert.equal(row.cards[3][0]?.id, ces[0]?.id);
+      assert.equal(row.cards[4][0], null);
+    }
+  }
+});
+
 test('a servant pinned in one alternative remains available for automatic slots in others', () => {
   const data = catalog([person(1), person(2), person(3)]);
   const player = account([held(1, 100), held(2), held(3, 100)]);
