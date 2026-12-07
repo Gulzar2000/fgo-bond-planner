@@ -13,6 +13,7 @@
   <script defer src="engine.js"></script>
   <script defer src="data-update.js"></script>
   <script defer src="app.js"></script>
+  <script defer src="app-update.js"></script>
   <script defer src="quests.js"></script>
 </head>
 <body>
@@ -25,6 +26,10 @@
       </div>
     </div>
     <p class="shell header-status" id="team-update-status" role="status" hidden></p>
+    <p class="shell header-status" id="app-update-controls" hidden>
+      <button type="button" id="app-update">检查程序更新</button>
+      <span id="app-update-status" role="status"></span>
+    </p>
   </header>
   <main class="shell">
     <section id="quest-library" aria-label="关卡列表">

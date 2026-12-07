@@ -31,6 +31,7 @@ public final class PlannerActivity extends Activity {
     private static final int OPEN_CAPTURE = 20;
     private static final int SAVE_EXPORT = 21;
     private WebView web;
+    private AppUpdater updater;
     private ValueCallback<Uri[]> pendingFile;
     private byte[] pendingExport;
     private String pendingExportName;
@@ -57,6 +58,7 @@ public final class PlannerActivity extends Activity {
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(true);
+        updater = new AppUpdater(this, web);
         web.addJavascriptInterface(new ExportBridge(), "AndroidPlanner");
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -88,6 +90,7 @@ public final class PlannerActivity extends Activity {
                     case "quest-classes.js":
                     case "engine.js":
                     case "data-update.js":
+                    case "app-update.js":
                     case "quests.js":
                     case "app.js": type = "text/javascript"; break;
                     default: return missing();
@@ -154,6 +157,16 @@ public final class PlannerActivity extends Activity {
 
     public final class ExportBridge {
         @JavascriptInterface
+        public void startUpdateCheck() {
+            runOnUiThread(() -> updater.check(false));
+        }
+
+        @JavascriptInterface
+        public void openAppUpdate() {
+            runOnUiThread(updater::open);
+        }
+
+        @JavascriptInterface
         public int availableMemoryMb() {
             ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
             if (manager == null) return -1;
@@ -196,6 +209,10 @@ public final class PlannerActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == AppUpdater.ALLOW_INSTALL) {
+            updater.returnedFromSettings();
+            return;
+        }
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
         if (request == OPEN_CAPTURE) finishFile(uri);
         if (request != SAVE_EXPORT) return;
@@ -226,6 +243,7 @@ public final class PlannerActivity extends Activity {
     @Override
     protected void onDestroy() {
         finishFile(null);
+        updater.close();
         web.destroy();
         super.onDestroy();
     }

@@ -2,8 +2,10 @@
 
 在 [GitHub Releases](https://github.com/Gulzar2000/fgo-bond-planner/releases/latest) 下载对应版本。
 
-- **PC 离线版**：完整解压 ZIP，用 Edge 或 Chrome 打开 `index.html`。Windows 也可双击 `Open Planner.cmd`，无需安装额外依赖。
-- **Android 版**：下载并安装 APK，支持 Android 8.0 及以上。
+- **PC 离线版**：完整解压 ZIP，用 Edge 或 Chrome 打开 `index.html`。Windows 也可双击 `Open Planner.cmd`。需要更新程序时，在原目录双击 `Update Planner.cmd`，成功后重新打开页面。保持原目录、浏览器和浏览器配置可继续使用已有设置。
+- **Android 版**：下载并安装 APK，支持 Android 8.0 及以上。应用打开后会在后台查询新版，也可以点页首的「检查程序更新」。有新版时选择下载，再按系统提示覆盖安装。首次从应用内安装时，Android 可能要求允许此应用安装未知来源应用。
+
+两端均可离线打开、导入抓包和计算。程序更新和在线资料刷新需要联网。已有旧版的用户首次启用程序更新时，Windows 用户可将完整 ZIP 解压到原目录并覆盖，Android 用户可手动下载 APK 覆盖安装。
 
 应用在本机解析明文或 Base64 编码的 `toplogin` JSON，缓存从者点数与库存等规划所需信息。
 
@@ -41,6 +43,6 @@
 
 离线卡面与职阶图标来自 Atlas Academy。可分别用 `node tools/cache-portraits.js <Chaldea 游戏数据目录>` 和 `node tools/export-quest-classes.js <Chaldea 游戏数据目录>` 刷新。
 
-Windows 构建 APK 使用 `pwsh -File android/build.ps1`，需要 JDK、Android SDK 的 API 35 和 Build Tools 36.0.0。签名材料存于本机 `android/.signing/`，后续覆盖安装需复用同一签名。
+Windows 构建 APK 使用 `pwsh -File android/build.ps1`，需要 JDK、Android SDK 的 API 35 和 Build Tools 36.0.0。构建 PC ZIP 使用 `pwsh -File tools/build-web.ps1`。发布时递增 Android 清单中的 `versionCode` 和 `versionName`，用匹配的 `vX.Y.Z` 正式版标签上传 `fgo-bond-planner.apk` 和 `fgo-bond-planner-web-X.Y.Z.zip`，两个客户端会用 GitHub Release 附件的 SHA-256 校验下载。签名材料存于本机 `android/.signing/`，后续覆盖安装需复用同一签名。
 
 项目代码采用 GNU AGPL v3，详见 [LICENSE](LICENSE)。

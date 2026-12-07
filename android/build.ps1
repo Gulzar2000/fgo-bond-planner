@@ -34,7 +34,7 @@ Invoke-Native "$tools\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\res", '-o'
 Invoke-Native "$tools\aapt2.exe" @('link', '-I', $api, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
     '-o', "$work\base.apk", "$work\resources.zip")
 Invoke-Native 'javac.exe' @('--release', '8', '-classpath', $api, '-encoding', 'UTF-8', '-d', "$work\classes",
-    "$PSScriptRoot\PlannerActivity.java")
+    "$PSScriptRoot\PlannerActivity.java", "$PSScriptRoot\AppUpdater.java", "$PSScriptRoot\UpdateApkProvider.java")
 Invoke-Native 'jar.exe' @('--create', '--file', "$work\classes.jar", '-C', "$work\classes", '.')
 Invoke-Native "$tools\d8.bat" @('--release', '--lib', $api, '--min-api', '26', '--output', "$work\dex", "$work\classes.jar")
 
@@ -42,7 +42,7 @@ $archive = [IO.Compression.ZipFile]::Open("$work\base.apk", [IO.Compression.ZipA
 try {
     $compression = [IO.Compression.CompressionLevel]::Optimal
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$work\dex\classes.dex", 'classes.dex', $compression) | Out-Null
-    foreach ($file in @('index.html','style.css','catalog.js','quest-index.js','quest-classes.js','engine.js','data-update.js','app.js','quests.js','LICENSE')) {
+    foreach ($file in @('index.html','style.css','catalog.js','quest-index.js','quest-classes.js','engine.js','data-update.js','app-update.js','app.js','quests.js','LICENSE')) {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $project $file), "assets/$file", $compression) | Out-Null
     }
     foreach ($portrait in Get-ChildItem -LiteralPath (Join-Path $project 'portraits') -File -Filter '*.png') {
