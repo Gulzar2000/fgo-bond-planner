@@ -978,20 +978,21 @@ function createBondEngine() {
     return a.filledServants - b.filledServants || a.filledCEs - b.filledCEs || a.cost - b.cost || compareRarity(a, b);
   }
 
-  function play(ctx, team, remaining, multiplier, repeats) {
+  function play(ctx, team, remaining, multiplier, repeats, room = remaining) {
     const next = [...remaining];
     const gains = [];
     team.members.forEach((member, i) => {
       if (member == null) return;
-      const gain = Math.min(next[member], team.raw[i] * multiplier * repeats);
+      const gain = Math.min(room[member], team.raw[i] * multiplier * repeats);
       next[member] -= gain;
       if (gain) gains.push([ctx.people[member].id, gain]);
     });
     return {next, gains};
   }
 
-  function rowEquipment(ctx, team) {
+  function rowEquipment(ctx, team, keepGear) {
     const cards = team.equipped.map((pair) => pair.map((ce) => ce ? {id: ce.id, name: ce.name, level: ce.level} : null));
+    if (keepGear) return {cards, cost: team.cost};
     let {cost, rates, flats} = team;
     const bonus = team.bond15.length * bond15Rate;
     for (const gear of [...team.automaticGear].sort((a, b) => b.cost - a.cost)) {
@@ -1061,8 +1062,8 @@ function createBondEngine() {
     return {formCoverage, formLabels};
   }
 
-  function rowFor(ctx, team, played, before, runs, tea) {
-    const equipment = rowEquipment(ctx, team);
+  function rowFor(ctx, team, played, before, runs, tea, keepGear) {
+    const equipment = rowEquipment(ctx, team, keepGear);
     const reached = [];
     const reached15 = [];
     for (const member of team.members) {
@@ -1330,28 +1331,36 @@ function createBondEngine() {
     return concreteTeam(ctx, members, profiles, gear, state, cards);
   }
 
-  function addScheduledRuns(ctx, state, entry, deadline) {
+  function addScheduledRuns(ctx, state, entry, deadline, caps, milestones) {
     let left = entry.runs;
     let added = 0;
     while (left > 0 && state.runs < ctx.maxRuns) {
       if (state.steps.length >= ctx.memory.rows || Date.now() >= deadline) return -1;
       const useTea = entry.tea && state.tea > 0;
+      if (caps && useTea !== entry.tea) return -1;
       const multiplier = useTea ? ctx.config.multiplier : 1;
-      const room = planningRoom(ctx, state.remaining);
+      const room = caps ? state.remaining.map((n, i) => Math.min(n, Math.max(0, caps[i] - gained(ctx, state.remaining, i))))
+        : planningRoom(ctx, state.remaining);
       const team = scoreTeam(ctx, entry.team, state.remaining);
       let useful = 0;
       let batch = Math.min(left, ctx.maxRuns - state.runs, useTea ? state.tea : Infinity);
       team.members.forEach((member, i) => {
         if (member == null || !team.raw[i]) return;
         const perRun = team.raw[i] * multiplier;
-        useful = Math.max(useful, Math.ceil(room[member] / perRun));
+        if (!caps) useful = Math.max(useful, Math.ceil(room[member] / perRun));
         const until15 = ctx.people[member].bond15Gap - gained(ctx, state.remaining, member);
-        if (until15 > 0 && until15 <= state.remaining[member]) batch = Math.min(batch, Math.ceil(until15 / perRun));
+        if (until15 > 0 && until15 <= (caps ? room[member] : state.remaining[member])) {
+          batch = Math.min(batch, Math.ceil(until15 / perRun));
+        }
+        if (milestones?.has(member)) {
+          const until = milestones.get(member) - gained(ctx, state.remaining, member);
+          if (until > 0 && until <= room[member]) batch = Math.min(batch, Math.ceil(until / perRun));
+        }
       });
-      batch = Math.min(batch, useful);
+      if (!caps) batch = Math.min(batch, useful);
       if (!batch) break;
-      const played = play(ctx, team, state.remaining, multiplier, batch);
-      state.steps.push(rowFor(ctx, team, played, state.remaining, batch, useTea));
+      const played = play(ctx, team, state.remaining, multiplier, batch, caps ? room : state.remaining);
+      state.steps.push(rowFor(ctx, team, played, state.remaining, batch, useTea, Boolean(caps)));
       state.remaining = played.next;
       state.lastTeam = entry.team;
       state.runs += batch;
@@ -1359,6 +1368,7 @@ function createBondEngine() {
       if (useTea) state.tea -= batch;
       left -= batch;
       added += batch;
+      if (milestones?.size) break;
     }
     return added;
   }
@@ -1439,6 +1449,237 @@ function createBondEngine() {
       schedule.push({team, tea: row.tea, runs: row.runs});
     }
     return {teams: [...teams.values()], schedule};
+  }
+
+  function lanternCap(ctx, i, rank) {
+    const person = ctx.people[i];
+    const canExceed = ctx.quotas[i] || ctx.countGoals?.[i];
+    return Math.max(ctx.normalRooms[i], canExceed ? threshold(person, rank) - person.points : 0);
+  }
+
+  function replayFormationOrder(ctx, blocks, events, deadline, plannedFeeds) {
+    const state = newScheduleState(ctx);
+    const ranks = ctx.people.map((person) => person.maxRank);
+    const caps = ctx.normalRooms ? ranks.map((rank, i) => lanternCap(ctx, i, rank)) : [...ctx.initial];
+    const pending = new Map();
+    for (const {id, level, source} of plannedFeeds ?? []) {
+      const i = ctx.personById.get(id);
+      if (!pending.has(i)) pending.set(i, []);
+      pending.get(i).push({id, level, source});
+    }
+    const feeds = [];
+    const filling = new Map();
+    const milestones = new Map();
+    function updateFeeds() {
+      for (const [i, queue] of pending) {
+        const person = ctx.people[i];
+        const progress = gained(ctx, state.remaining, i);
+        const gap = threshold(person, ranks[i]) - person.points;
+        if (filling.has(i) && progress >= gap) {
+          if (ctx.countGoals) filling.get(i).filledAfter = state.runs;
+          filling.delete(i);
+        }
+        if (queue.length && progress >= gap && state.runs < ctx.maxRuns) {
+          const feed = {...queue.shift(), afterRun: state.runs};
+          ranks[i] = feed.level;
+          caps[i] = lanternCap(ctx, i, feed.level);
+          filling.set(i, feed);
+          feeds.push(feed);
+        }
+        if (queue.length || filling.has(i)) milestones.set(i, threshold(person, ranks[i]) - person.points);
+        else { milestones.delete(i); pending.delete(i); }
+      }
+    }
+    let nextEvent = 0;
+    function checkEvents() {
+      while (events[nextEvent]?.run === state.runs) {
+        const {i, level, feed, reached} = events[nextEvent++];
+        const person = ctx.people[i];
+        const points = person.points + gained(ctx, state.remaining, i);
+        if (feed) {
+          if (level !== ranks[i] + 1 || points < threshold(person, ranks[i])) return false;
+          ranks[i] = level;
+          caps[i] = lanternCap(ctx, i, level);
+        } else if ((points >= threshold(person, level)) !== reached) return false;
+      }
+      return true;
+    }
+    for (const {key, entries} of blocks) {
+      for (const entry of entries) {
+        let left = entry.runs;
+        while (left > 0) {
+          if (!checkEvents()) return null;
+          if (plannedFeeds) updateFeeds();
+          const runs = Math.min(left, (events[nextEvent]?.run ?? Infinity) - state.runs);
+          const start = state.steps.length;
+          const added = addScheduledRuns(ctx, state, {...entry, runs}, deadline, caps, plannedFeeds ? milestones : undefined);
+          if (added <= 0 || (!plannedFeeds && added !== runs)) return null;
+          for (let i = start; i < state.steps.length; i++) {
+            const row = state.steps[i];
+            if (row.cost !== entry.cost || formationKey(row) !== key) return null;
+          }
+          left -= added;
+        }
+      }
+    }
+    if (plannedFeeds) {
+      updateFeeds();
+      return {...state, feeds, ranks, lanternPlan: summarizeLanternPlan(ctx, state.remaining, feeds, feeds.length - filling.size)};
+    }
+    return checkEvents() && nextEvent === events.length ? state : null;
+  }
+
+  function groupAdjacentFormations(blocks) {
+    const grouped = [];
+    for (const block of blocks) {
+      const last = grouped.at(-1);
+      if (last?.key === block.key) last.entries.push(...block.entries);
+      else grouped.push({key: block.key, entries: [...block.entries]});
+    }
+    return grouped;
+  }
+
+  function groupRepeatedFormations(ctx, chosen) {
+    if (chosen.steps.length < 3 || chosen.steps.length > ctx.memory.rotationRows) return chosen.steps;
+    const rows = chosen.steps.filter((row) => row.runs);
+    const keys = rows.map(formationKey);
+    const distinct = new Set(keys).size;
+    const blocksBefore = keys.filter((key, i) => key !== keys[i - 1]).length;
+    if (blocksBefore <= distinct) return chosen.steps;
+
+    const deadline = Date.now() + 500;
+    const saved = savedSchedule(ctx, chosen, deadline);
+    if (!saved) return chosen.steps;
+    const entries = rows.map((row, i) =>
+      ({key: keys[i], entries: [{...saved.schedule[i], cost: row.cost}]}));
+    const events = (chosen.feeds ?? []).flatMap(({afterRun, filledAfter, id, level}) => {
+      const i = ctx.personById.get(id);
+      const feed = {run: afterRun, i, level, feed: true};
+      return filledAfter == null ? [feed] : [feed,
+        {run: filledAfter - 1, i, level, reached: false}, {run: filledAfter, i, level, reached: true}];
+    }).sort((a, b) => a.run - b.run);
+    const replayContext = {...ctx, maxRuns: chosen.runs};
+    const teaRuns = sum(saved.schedule.map((entry) => entry.tea ? entry.runs : 0));
+    let blocks = groupAdjacentFormations(entries);
+    let steps = chosen.steps;
+    let attempts = 0;
+    const maxAttempts = 128;
+    while (blocks.length > distinct && attempts < maxAttempts && Date.now() < deadline) {
+      const positions = new Map();
+      blocks.forEach(({key}, i) => {
+        if (!positions.has(key)) positions.set(key, []);
+        positions.get(key).push(i);
+      });
+      let improvement = false;
+      for (const indices of positions.values()) {
+        if (indices.length < 2) continue;
+        // Try the whole group first, then individual pairs when a milestone blocks it.
+        const groups = indices.length === 2 ? [indices] : [indices, ...indices.slice(1).map((index, i) => [indices[i], index])];
+        for (const group of groups) {
+          const selected = new Set(group);
+          const moved = group.map((i) => blocks[i]);
+          for (const anchor of [group[0], group.at(-1)]) {
+            if (++attempts > maxAttempts || Date.now() >= deadline) return steps;
+            const candidate = groupAdjacentFormations(blocks.flatMap((block, i) =>
+              i === anchor ? moved : selected.has(i) ? [] : [block]));
+            if (candidate.length >= blocks.length) continue;
+            const replay = replayFormationOrder(replayContext, candidate, events, deadline);
+            if (!replay || replay.runs !== chosen.runs || replay.total !== chosen.total || ctx.config.teaCount - replay.tea !== teaRuns ||
+                replay.remaining.some((n, i) => n !== chosen.remaining[i])) continue;
+            blocks = candidate;
+            steps = replay.steps;
+            improvement = true;
+            break;
+          }
+          if (improvement) break;
+        }
+        if (improvement) break;
+      }
+      if (!improvement) break;
+    }
+    return steps;
+  }
+
+  function* formationOrders(groups) {
+    if (groups.length <= 1) {
+      yield groups;
+      return;
+    }
+    for (const group of groups) {
+      for (const rest of formationOrders(groups.filter((other) => other !== group))) yield [group, ...rest];
+    }
+  }
+
+  function forceGroupFormations(ctx, chosen) {
+    const rows = chosen.steps.filter((row) => row.runs);
+    const keys = rows.map(formationKey);
+    const distinct = new Set(keys).size;
+    if (countSwitches(rows) <= Math.max(0, distinct - 1)) return {status: 'alreadyGrouped'};
+
+    const deadline = Date.now() + 600;
+    const saved = savedSchedule(ctx, chosen, deadline);
+    if (!saved) return {status: 'unavailable'};
+    const groups = new Map();
+    rows.forEach((row, i) => {
+      const key = keys[i];
+      if (!groups.has(key)) groups.set(key, {key, entries: []});
+      groups.get(key).entries.push({...saved.schedule[i], cost: row.cost});
+      groups.get(key).last = i;
+    });
+    const blocks = [...groups.values()];
+    const orders = [
+      blocks, [...blocks].reverse(), [...blocks].sort((a, b) => a.last - b.last),
+    ];
+    const replayContext = {...ctx, maxRuns: chosen.runs};
+    const visited = new Set();
+    let best = null;
+    let bestScore = null;
+    function evaluate(order) {
+      const key = JSON.stringify(order.map((block) => block.key));
+      if (visited.has(key)) return;
+      visited.add(key);
+      const candidate = replayFormationOrder(replayContext, order, [], deadline, chosen.feeds);
+      if (!candidate || candidate.runs !== chosen.runs) return;
+      const lantern = candidate.lanternPlan;
+      let missedGoals = 0;
+      let goalGap = 0;
+      let lost = 0;
+      candidate.remaining.forEach((remaining, i) => {
+        const gain = gained(ctx, candidate.remaining, i);
+        const goal = Math.max(ctx.config.mode === 'all' ? ctx.targets[i] : 0, ctx.required?.[i] ?? 0);
+        if (gain < goal) missedGoals++;
+        goalGap += Math.max(0, goal - gain);
+        lost += Math.max(0, remaining - chosen.remaining[i]);
+      });
+      const score = [Number(lantern?.complete ?? true), -Math.max(0, (lantern?.target ?? 0) - (lantern?.filled ?? 0)),
+        -missedGoals, -goalGap, -(lantern?.targetGap ?? 0), planQuartz(ctx, candidate.remaining), -lost, candidate.total];
+      const difference = bestScore ? score.findIndex((value, i) => value !== bestScore[i]) : -1;
+      if (!bestScore || (difference >= 0 && score[difference] > bestScore[difference])) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    for (const order of orders) evaluate(order);
+    if (blocks.length <= 5) {
+      for (const order of formationOrders(blocks)) {
+        if (Date.now() >= deadline) break;
+        evaluate(order);
+      }
+    } else {
+      for (let i = 1; i < Math.min(blocks.length, 16) && Date.now() < deadline; i++) {
+        evaluate([...blocks.slice(i), ...blocks.slice(0, i)]);
+      }
+    }
+    if (!best) return {status: 'unavailable'};
+    const losses = ctx.people.flatMap(({id, points, growth}, i) => {
+      const lost = best.remaining[i] - chosen.remaining[i];
+      if (lost <= 0) return [];
+      const before = points + gained(ctx, chosen.remaining, i);
+      const after = before - lost;
+      const levels = growth.slice(0, 15).flatMap((mark, j) => mark > after && mark <= before ? [j + 1] : []);
+      return [{id, lost, levels}];
+    });
+    return {status: 'grouped', candidate: {...chosen, ...best}, losses};
   }
 
   function replaySwap(ctx, saved, state, start, replacements, deadline) {
@@ -2278,12 +2519,7 @@ function createBondEngine() {
         stalled = segmentLimitReached = true;
         break;
       }
-      const capAt = (i, rank) => {
-        const p = ctx.people[i];
-        const canExceed = ctx.quotas[i] || ctx.countGoals?.[i];
-        return Math.max(ctx.normalRooms[i], canExceed ? threshold(p, rank) - p.points : 0);
-      };
-      const room = (i, rank) => Math.min(remaining[i], Math.max(0, capAt(i, rank) - gained(ctx, remaining, i)));
+      const room = (i, rank) => Math.min(remaining[i], Math.max(0, lanternCap(ctx, i, rank) - gained(ctx, remaining, i)));
       const canFeed = ctx.people.map((p, i) => ranks[i] < p.maxRank + ctx.quotas[i] &&
         gained(ctx, remaining, i) >= threshold(p, ranks[i]) - p.points &&
         (!hasGoals || needs[i] > 0 || all && !ctx.rotationGoals && p.allowFixed15));
@@ -2374,6 +2610,11 @@ function createBondEngine() {
       previous = selected;
       if (steps.length % 8 === 0) progress?.({runs, total, segments: steps.length});
     }
+    return {steps, runs, total, remaining, stalled, segmentLimitReached, feeds, ranks,
+      lanternPlan: summarizeLanternPlan(ctx, remaining, feeds, feeds.length - feeding.size, goals)};
+  }
+
+  function summarizeLanternPlan(ctx, remaining, feeds, filled, goals = ctx.countGoals) {
     const unmet = ctx.required.flatMap((goal, i) => {
       const gap = Math.max(0, goal - gained(ctx, remaining, i));
       if (!gap) return [];
@@ -2384,12 +2625,11 @@ function createBondEngine() {
       if (!ctx.eligible[ctx.personById.get(id)]) unmet.push({...goal, unavailable: true});
     }
     const autoSpent = feeds.filter((feed) => feed.source === 'auto').length;
-    const filled = feeds.length - feeding.size;
     const target = ctx.countGoals ? ctx.config.lanternTarget : null;
     const targetGap = ctx.countGoals ? sum(goals.map((goal, i) => Math.max(0, goal - gained(ctx, remaining, i)))) : 0;
-    return {steps, runs, total, remaining, stalled, segmentLimitReached, feeds, ranks, lanternPlan: {manualSpent: feeds.length - autoSpent,
+    return {manualSpent: feeds.length - autoSpent,
       manualBudget: sum(ctx.manual), autoSpent, autoBudget: sum(ctx.automatic) + ctx.unused, unmet, filled, target, targetGap,
-      complete: filled >= (target ?? 0) && !unmet.length && (!ctx.config.mustFinishAuto || autoSpent === sum(ctx.automatic) + ctx.unused)}};
+      complete: filled >= (target ?? 0) && !unmet.length && (!ctx.config.mustFinishAuto || autoSpent === sum(ctx.automatic) + ctx.unused)};
   }
 
   function chooseLanternPlan(ctx, selected, budget, progress) {
@@ -2626,12 +2866,24 @@ function createBondEngine() {
         noGoalWithinBudget: Boolean(exactResult?.noGoalWithinBudget && !ctx.unsupported.length && !ctx.missingThresholds.length),
         unsupported: ctx.unsupported, missingThresholds: ctx.missingThresholds, bounds};
     }
-    result.steps = alignFormations(ctx, result.steps);
-    const output = finish(result, checked);
+    function finishWithGrouping(chosen, exactResult, limit) {
+      const finished = finish(chosen, exactResult, limit);
+      if (config.forceGrouping) {
+        const {status, candidate, losses} = forceGroupFormations(ctx, chosen);
+        const grouped = candidate && finish(candidate, null, limit);
+        if (grouped) grouped.proven = false;
+        finished.forceGrouping = {status, grouped, losses};
+      }
+      return finished;
+    }
+    result.steps = groupRepeatedFormations(ctx, {...result, steps: alignFormations(ctx, result.steps)});
+    const output = finishWithGrouping(result, checked);
     if (config.switchExtraRuns != null) {
       const search = lanternMode ? lanternSwitchSearch(ctx, result, config.switchExtraRuns, progress)
         : fewerSwitches(ctx, result, config.switchExtraRuns, progress);
-      output.switchSearch = {...search, alternative: search.alternative ? finish(search.alternative, null, search.ceiling) : null};
+      const alternative = search.alternative;
+      if (alternative) alternative.steps = groupRepeatedFormations(ctx, alternative);
+      output.switchSearch = {...search, alternative: alternative ? finishWithGrouping(alternative, null, search.ceiling) : null};
     }
     return output;
   }

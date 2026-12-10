@@ -38,7 +38,7 @@ const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
 const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern', 'optimize-quartz',
   'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
-  'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'auto-lanterns-strategy', 'lantern-target'];
+  'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'auto-lanterns-strategy', 'lantern-target', 'force-grouping'];
 const libraryFields = ['library-search', 'library-type', 'library-war'];
 const phaseDefaults = new Set(['quest-ap', 'quest-bond', 'support', 'grand-mode', 'grand-max']);
 const questProfiles = new Map();
@@ -1106,6 +1106,7 @@ function configFromForm() {
     eventBonus: $('event').checked, frontBonus: $('front').checked,
     onlyCnSupport: $('region').value === 'CN', grandMax: $('grand-mode').checked ? numberIn('grand-max') ?? 0 : 0,
     exact: $('exact').checked, switchExtraRuns: $('fewer-switches').checked ? numberIn('switch-extra-runs') : null,
+    forceGrouping: $('force-grouping').checked,
     supplementedCEs: [...supplementedCEs], excludedServants: [...excludedServants],
     cePriorityKeys,
     declaredCEs: templates.flatMap((slots) => slots.flatMap((slot) => slot.support ? [] : [slot.ce, slot.rewardCe].filter(Boolean))),
@@ -1223,7 +1224,12 @@ function showPlannerTab(results, scroll = false) {
   syncBackToTop();
 }
 
-function visiblePlan() { return showingFewer ? result?.switchSearch?.alternative : result; }
+function selectedPlan() { return showingFewer ? result?.switchSearch?.alternative : result; }
+
+function visiblePlan() {
+  const plan = selectedPlan();
+  return plan?.forceGrouping?.grouped ?? plan;
+}
 
 function renderSwitchComparison(baseline) {
   const search = baseline.switchSearch;
@@ -1235,7 +1241,8 @@ function renderSwitchComparison(baseline) {
   const all = resultConfig.mode === 'all';
   const alternative = search.alternative;
   if (alternative) {
-    choices.replaceChildren(...[[baseline, '原方案', false], [alternative, '少换队方案', true]].map(([plan, title, selected]) => {
+    choices.replaceChildren(...[[baseline, '原方案', false], [alternative, '少换队方案', true]].map(([base, title, selected]) => {
+      const plan = base.forceGrouping?.grouped ?? base;
       const button = element('button', '', 'plan-tab');
       button.type = 'button';
       button.setAttribute('aria-pressed', String(showingFewer === selected));
@@ -1254,13 +1261,40 @@ function renderSwitchComparison(baseline) {
     : all ? '让全员达标' : '保留原方案给每位从者的有效羁绊';
   const tradeoff = alternative && alternative.runs > baseline.runs && alternative.switches < baseline.switches
     ? `多打 ${fmt(alternative.runs - baseline.runs)} 局，少换队 ${fmt(baseline.switches - alternative.switches)} 次。` : '';
-  status.textContent = `最多 ${fmt(search.ceiling)} 局，${goal}。${tradeoff}${outcome}`;
+  const scope = resultConfig.forceGrouping ? '聚合前的少换队搜索。' : '';
+  status.textContent = `${scope}最多 ${fmt(search.ceiling)} 局，${goal}。${tradeoff}${outcome}`;
 }
 
 function renderResult() {
   $('export-status').hidden = true;
   renderSwitchComparison(result);
+  renderGroupingComparison(selectedPlan());
   renderSelectedPlan(visiblePlan());
+}
+
+function renderGroupingComparison(base) {
+  const grouping = base.forceGrouping;
+  const summary = $('force-grouping-summary');
+  const details = $('force-grouping-details');
+  summary.hidden = !grouping;
+  details.hidden = !grouping?.losses?.length;
+  details.open = false;
+  const grouped = grouping?.grouped;
+  if (!grouped) {
+    summary.textContent = grouping?.status === 'alreadyGrouped' ? '相同编队已连续安排。'
+      : '本次未能完成强制聚合，当前显示聚合前的方案。';
+    $('force-grouping-losses').replaceChildren();
+    return;
+  }
+  const signed = (value) => value > 0 ? `+${fmt(value)}` : value < 0 ? `−${fmt(-value)}` : '±0';
+  const differences = [`少换 ${fmt(base.switches - grouped.switches)} 次队`,
+    `有效羁绊 ${signed(grouped.total - base.total)}`, `圣晶石 ${signed(grouped.quartz - base.quartz)}`];
+  if (base.lanternPlan) differences.push(`刷满梦火 ${signed(grouped.lanternPlan.filled - base.lanternPlan.filled)}`);
+  summary.textContent = `强制聚合后 · ${differences.join(' · ')}`;
+  $('force-grouping-losses').replaceChildren(...[...grouping.losses].sort((a, b) => b.lost - a.lost).map(({id, lost, levels}) => {
+    const missed = levels.length ? ` · 未达到 ${levels.map((level) => `Lv.${level}`).join('、')}` : '';
+    return element('p', `${personName(id)} · −${fmt(lost)} 点${missed}`, 'filter-row note');
+  }));
 }
 
 function stageValue(node, changed) {
@@ -1301,7 +1335,8 @@ function renderSelectedPlan(result) {
   }));
   const notes = [];
   if (all && resultConfig.quest.classLabel) notes.push(`达标范围：${result.eligible} 位可上阵的 ${resultConfig.quest.classLabel}。`);
-  if (showingFewer) notes.push('当前找到的少换队方案。');
+  if (selectedPlan()?.forceGrouping?.grouped) notes.push('当前显示强制聚合后的回放结果。');
+  else if (showingFewer) notes.push('当前找到的少换队方案。');
   else if (result.proven) notes.push('按当前模型已证明全局最优。');
   else if (result.noGoalWithinBudget) notes.push('已证明当前预算无法让全员达标。');
   else notes.push('当前找到的轮换方案。尚未证明全局最优。');

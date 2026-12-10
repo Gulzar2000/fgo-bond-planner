@@ -383,9 +383,36 @@ summary span {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  container: formation-controls / inline-size;
 }
 
 .formation-controls select { width: auto; min-width: 8rem; }
+
+.formation-controls .force-grouping {
+  margin-inline-start: auto;
+  padding: 5px 9px;
+  border: 1px solid #d4e2e0;
+  border-radius: 8px;
+  background: var(--soft);
+  cursor: pointer;
+}
+
+.force-grouping small {
+  max-inline-size: 13em;
+  margin-top: 1px;
+  line-height: 1.35;
+}
+
+.force-grouping small span { display: inline-block; }
+
+@container formation-controls (max-width: 33.5rem) {
+  .formation-controls .force-grouping {
+    flex: 1 0 100%;
+    margin-inline-start: 0;
+  }
+
+  .force-grouping small { max-inline-size: none; }
+}
 
 .slots {
   display: grid;

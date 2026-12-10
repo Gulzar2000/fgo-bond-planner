@@ -460,6 +460,73 @@ test('a pinned servant may exceed the chosen cap and switches on +25% the follow
   }
 });
 
+test('grouping repeated formations preserves each servant’s bond when order changes the Lv.15 bonus', () => {
+  const points = [1458, 821, 958, 980, 866];
+  const data = catalog(points.map((_, i) => person(i + 1)));
+  const player = account(points.map((value, i) => i ? held(i + 1, value, 9) : held(1, value, 14, 15)));
+  const result = plan(data, player, config({level: 15, quest: {bond: 12, ap: 40}, runLimit: 5,
+    teaCount: 2, exact: false, slots: [{servant: 1}, {}, {}]}));
+  assert.deepEqual([result.runs, result.ap, result.switches, result.total], [5, 200, 3, 228]);
+  assert.deepEqual(result.steps.map(({members, tea, bond15}) => [members, tea, bond15]), [
+    [[1, 2, 5], true, []], [[1, 2, 3], true, []], [[1, 2, 3], false, [1]],
+    [[1, 2, 4], false, [1]], [[1, 2, 5], false, [1]],
+  ]);
+  const gains = result.steps.flatMap((row) => row.gains);
+  assert.deepEqual(points.map((_, i) => gains.reduce((total, [id, n]) => total + (id === i + 1 ? n : 0), 0)),
+    [42, 93, 39, 15, 39]);
+  assert.deepEqual(result.steps[1].reached15, [1]);
+  assert.deepEqual(result.shortfalls.map(({id, gap}) => [id, gap]), [[2, 586], [3, 503], [4, 505], [5, 595]]);
+});
+
+test('grouping repeated formations preserves dreamfire feeding and completion runs', () => {
+  const points = [1387, 985, 931, 942, 937, 957];
+  const data = catalog(points.map((_, i) => person(i + 1)));
+  const player = account(points.map((value, i) => i ? held(i + 1, value, 9) : held(1, value, 13, 14)));
+  const result = plan(data, player, config({mode: 'lanterns', lanternTarget: 1, runLimit: 4, teaCount: 1,
+    quest: {bond: 36, ap: 40}, slots: [{servant: 1}, {}, {}], exact: false,
+    manualLanterns: [{id: 1, maxLevel: 15, mustFinish: true}]}));
+  assert.deepEqual([result.runs, result.switches], [3, 1]);
+  assert.deepEqual(result.steps.map(({members, tea}) => [members, tea]), [
+    [[1, 3, 4], false], [[1, 3, 4], false], [[1, 5, 6], true],
+  ]);
+  assert.deepEqual(result.feeds, [{afterRun: 1, filledAfter: 3, id: 1, level: 15, source: 'manual'}]);
+  assert.deepEqual(result.remaining, [0, 15, 0, 0, 0, 0]);
+  assert.equal(result.lanternPlan.complete, true);
+});
+
+test('forced grouping keeps quartz when the route with less bond loss would miss a reward', () => {
+  const points = [1448, 757, 941, 950, 983, 832];
+  const data = catalog(points.map((_, i) => ({...person(i + 1), rarity: 5})));
+  const player = account(points.map((value, i) => held(i + 1, value, Math.floor(value / 100), i ? 10 : 15)));
+  const settings = {level: 15, quest: {bond: 16, ap: 40}, runLimit: 4, teaCount: 3,
+    exact: false, slots: [{servant: 1}, {}, {}]};
+  const baseline = plan(data, player, config(settings));
+  assert.equal(baseline.forceGrouping, undefined);
+  assert.deepEqual([baseline.runs, baseline.switches, baseline.total, baseline.quartz], [4, 2, 300, 36]);
+  const {status, grouped, losses} = plan(data, player, config({...settings, forceGrouping: true})).forceGrouping;
+  assert.equal(status, 'grouped');
+  assert.deepEqual([grouped.runs, grouped.ap, grouped.switches, grouped.total, grouped.quartz], [4, 160, 1, 292, 36]);
+  assert.equal(grouped.steps.reduce((n, row) => n + (row.tea ? row.runs : 0), 0), 3);
+  assert.deepEqual(losses, [{id: 2, lost: 4, levels: []}, {id: 3, lost: 4, levels: []}]);
+  assert.equal(grouped.proven, false);
+});
+
+test('forced grouping replays a legal dreamfire unlock and counts the completed cap', () => {
+  const points = [1388, 933, 839, 828, 942];
+  const data = catalog(points.map((_, i) => ({...person(i + 1), rarity: 5})));
+  const player = account(points.map((value, i) => held(i + 1, value, Math.floor(value / 100), i ? 10 : 14)));
+  const result = plan(data, player, config({level: 15, quest: {bond: 26, ap: 40}, runLimit: 7, teaCount: 2,
+    exact: false, forceGrouping: true, slots: [{servant: 1}, {}, {}],
+    manualLanterns: [{id: 1, maxLevel: 15, mustFinish: true}]}));
+  const {status, grouped} = result.forceGrouping;
+  assert.equal(status, 'grouped');
+  assert.deepEqual([result.switches, grouped.switches, grouped.runs], [3, 2, 7]);
+  assert.deepEqual(grouped.feeds, [{afterRun: 1, id: 1, level: 15, source: 'manual'}]);
+  assert.deepEqual(grouped.steps[0].gains.find(([id]) => id === 1), [1, 12]);
+  assert.equal(grouped.lanternPlan.filled, 1);
+  assert.equal(grouped.lanternPlan.complete, true);
+});
+
 test('absolute extra rounds enable fewer switches without reducing anyone’s credited bond', () => {
   const data = catalog([person(1, [901]), person(2, [902])], [
     card(11, [effect(1000, 0, [901])]), card(12, [effect(1000, 0, [902])]),
@@ -510,7 +577,8 @@ test('long blocks use real extra rounds to cut many swaps while matching every s
   const settings = {quest: {bond: 20, ap: 40}, slots: [{}, {}, {}], runLimit: 200, maxCost: 3, exact: false, switchExtraRuns: 25};
   const result = plan(data, player, config(settings));
   const {alternative} = result.switchSearch;
-  assert.deepEqual([result.runs, result.switches], [56, 12]);
+  assert.deepEqual([result.runs, result.switches], [56, 11]);
+  assert.equal(result.switchSearch.baselineSwitches, result.switches);
   assert.deepEqual([alternative.runs, alternative.switches], [66, 2]);
   assert.ok(alternative.steps.every((step) => step.runs > 0 && step.gains.length > 0));
   assert.deepEqual(alternative.remaining, result.remaining);

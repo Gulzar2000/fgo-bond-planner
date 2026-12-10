@@ -144,6 +144,10 @@
               <select id="formation-select" aria-label="当前编辑的编队"></select>
               <button type="button" id="formation-copy">复制为新编队</button>
               <button type="button" id="formation-remove" disabled>移除本队</button>
+              <label class="check force-grouping">
+                <input type="checkbox" id="force-grouping" aria-describedby="force-grouping-hint">
+                <span><strong>强制聚合相同编队</strong><small id="force-grouping-hint"><span>将同编队聚合在一起，</span><span>可能损失效率</span></small></span>
+              </label>
             </div>
             <p class="note">计算时可在各套编队之间轮换，未锁定的位置由计算器补齐。</p>
             <div class="grid two">
@@ -191,6 +195,8 @@
       <div id="plan-choice" class="plan-choice" role="group" aria-label="对照方案" hidden></div>
       <p id="switch-search-note" class="note" hidden></p>
       <div class="metrics" id="metrics"></div>
+      <p class="note" id="force-grouping-summary" hidden></p>
+      <details id="force-grouping-details" class="panel filters" hidden><summary>查看逐人羁绊损失</summary><div class="check-list" id="force-grouping-losses"></div></details>
       <div class="result-rewards">
         <div class="reward-totals">
           <p>总计喂梦火数量（刷满数量）：<strong id="result-lantern-total"></strong></p>
