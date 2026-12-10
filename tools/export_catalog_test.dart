@@ -230,6 +230,7 @@ void main() {
             'name': s.lName.cn,
             'no': s.collectionNo,
             'classId': s.classId,
+            'rarity': s.rarity,
             'cnCostumeTrait': data.mappingData.isSvtTraitRelease(
               svtCollectionNo: s.collectionNo,
               trait: Trait.hasCostume.value,

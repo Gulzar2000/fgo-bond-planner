@@ -8,9 +8,48 @@ function createBondEngine() {
   const threshold = (person, level) => level === 0 ? 0 : person.growth[level - 1];
   const isSelectableCE = ({id}) => id !== 9408810; // 越过大洪水
   const mashId = 800100;
+  const angraId = 1100100;
+  const rarityByCost = {3: 1, 4: 2, 7: 3, 12: 4, 16: 5};
+  const quartzByRarity = [[2, 2, 2, 2], [0, 0, 0, 1], [0, 0, 1, 1],
+    [1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]];
   const paladinForm = 800190;
   const stargazingField = 94000081;
   const stargazingRate = 200;
+
+  function servantRarity(person) {
+    if (person.id === angraId) return 0;
+    // Older bundled catalogs only store the base form's COST.
+    return person.rarity ?? (person.id === mashId ? 4 : rarityByCost[person.variants?.[0]?.cost]);
+  }
+
+  function quartzRewards(person, rank, points) {
+    const early = quartzByRarity[servantRarity(person)] ?? [];
+    const rewards = [];
+    let previous = points;
+    for (let level = Math.max(6, rank + 1); level <= 15; level++) {
+      const payout = level >= 11 ? 30 : early[level - 6];
+      const mark = threshold(person, level);
+      if (!payout || !valid(mark) || mark <= previous) continue;
+      rewards.push({mark, payout, rate: payout / (mark - previous)});
+      previous = mark;
+    }
+    return rewards;
+  }
+
+  function quartzEarned(person, start, end) {
+    let total = 0;
+    for (const {mark, payout} of person.quartzRewards) {
+      if (mark > end) break;
+      if (mark > start) total += payout;
+    }
+    return total;
+  }
+
+  function planQuartz(ctx, remaining) {
+    return ctx.people.reduce((total, person, i) => total +
+      quartzEarned(person, person.points, person.points + gained(ctx, remaining, i)), 0);
+  }
+
   const memoryLimits = {
     normal: {beam: 24, teams: 12000, memoCells: 1800000, rotationTeams: 1200, rotationRows: 1500, rows: 6000},
     balanced: {beam: 20, teams: 6000, memoCells: 640000, rotationTeams: 400, rotationRows: 600, rows: 3000},
@@ -236,6 +275,7 @@ function createBondEngine() {
   }
 
   function prepare(catalog, account, config) {
+    const optimizeQuartz = config.mode === 'runs' && Boolean(config.optimizeQuartz);
     const {level, mode, maxCost, apBudget, runLimit, teaCount, multiplier} = config;
     const quest = {...config.quest, fieldSet: new Set(config.quest.field ?? [])};
     const cap = catalog.rateCap;
@@ -348,6 +388,7 @@ function createBondEngine() {
       const locked15Cap = allowFixed15 && valid(bond15) ? Math.min(bond15, unlocked ?? 0) : 0;
       const requestedCap = Math.max(normalCap, locked15Cap);
       people.push({...base, ...row, profiles, formOptions, cost: Math.min(...profiles.map((p) => p.cost)), locked, lantern, bond15Gap, allowFixed15,
+        quartzRewards: quartzRewards(base, row.rank, row.points),
         gap: Math.max(0, (goal ?? 0) - row.points), room: Math.max(0, requestedCap - row.points)});
     }
     const personById = new Map(people.map((p, i) => [p.id, i]));
@@ -397,7 +438,7 @@ function createBondEngine() {
     const initial = people.map((p, i) => eligible[i] ? p.room : 0);
     const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
     const memory = Object.hasOwn(memoryLimits, config.memoryMode) ? memoryLimits[config.memoryMode] : memoryLimits.normal;
-    return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax, memory,
+    return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax, memory, optimizeQuartz,
       ownMap, supportMap, supportGroups, missingThresholds, unsupported, catchUpGoals};
   }
 
@@ -438,6 +479,50 @@ function createBondEngine() {
 
   function credits(team, raw, remaining, multiplier, scoreRoom = remaining) {
     return sum(team.map((member, i) => member == null ? 0 : Math.min(scoreRoom[member], raw[i] * multiplier)));
+  }
+
+  function rewardProgress(person, start, end, cap) {
+    // Use fractional progress to rank partial plans and count only completed rewards in the result.
+    let value = 0;
+    let previous = person.points;
+    for (const {mark, payout, rate} of person.quartzRewards) {
+      if (mark > cap || previous >= end) break;
+      if (mark > start) {
+        value += (Math.min(end, mark) - Math.max(start, previous)) * rate;
+        if (end >= mark) value += payout;
+      }
+      previous = mark;
+    }
+    return value;
+  }
+
+  function quartzProgress(ctx, team, raw, remaining, multiplier, room) {
+    if (!ctx.optimizeQuartz) return 0;
+    let value = 0;
+    for (const [position, i] of team.entries()) {
+      if (i == null || !room[i] || !raw[position]) continue;
+      const person = ctx.people[i];
+      const start = person.points + gained(ctx, remaining, i);
+      const end = start + Math.min(room[i], raw[position] * multiplier);
+      value += rewardProgress(person, start, end, person.points + ctx.initial[i]);
+    }
+    return value;
+  }
+
+  function runsToQuartz(ctx, member, remaining, room, gainPerRun) {
+    if (!ctx.optimizeQuartz) return Infinity;
+    const person = ctx.people[member];
+    const start = person.points + gained(ctx, remaining, member);
+    const reward = person.quartzRewards.find(({mark}) => mark > start && mark <= start + room);
+    return reward ? Math.ceil((reward.mark - start) / gainPerRun) : Infinity;
+  }
+
+  function canKeepTeam(ctx, current, selected, remaining, multiplier, room, keep) {
+    const selectedQuartz = quartzProgress(ctx, selected.members, selected.raw, remaining, multiplier, room);
+    const currentQuartz = quartzProgress(ctx, current.members, current.raw, remaining, multiplier, room);
+    if (selectedQuartz || currentQuartz) return currentQuartz > 0 && currentQuartz >= keep * selectedQuartz;
+    const available = credits(current.members, current.raw, remaining, multiplier, room);
+    return available > 0 && available >= keep * credits(selected.members, selected.raw, remaining, multiplier, room);
   }
 
   function matchGear(choices) {
@@ -541,9 +626,10 @@ function createBondEngine() {
     for (const profiles of teamProfiles(ctx, team)) {
       const candidate = optimizeProfileGear(ctx, team, profiles, grand, remaining, scoreRoom, multiplier, fillOnly);
       if (!candidate) continue;
+      const quartz = (draft) => fillOnly ? 0 : quartzProgress(ctx, team, draft.raw, remaining, multiplier, scoreRoom);
       const score = (draft) => fillOnly ? 0 : credits(team, draft.raw, remaining, multiplier, scoreRoom);
       const extra = (draft) => fillOnly ? 0 : credits(team, draft.raw, remaining, multiplier);
-      if (!best || (score(candidate) - score(best) || extra(candidate) - extra(best) ||
+      if (!best || (quartz(candidate) - quartz(best) || score(candidate) - score(best) || extra(candidate) - extra(best) ||
           sum(candidate.raw) - sum(best.raw) || candidate.filledCEs - best.filledCEs) > 0) best = candidate;
     }
     return best;
@@ -556,13 +642,14 @@ function createBondEngine() {
     let states = [{cost, rates: base.map((v) => v[0]), flats: base.map((v) => v[1]), choices: [], score: 0}];
     for (const [index, slot] of gear.entries()) {
       const final = index === gear.length - 1;
-      const compare = (a, b) => b.score - a.score || b.extra - a.extra || b.rawScore - a.rawScore || b.filled - a.filled ||
+      const compare = (a, b) => b.quartz - a.quartz || b.score - a.score || b.extra - a.extra || b.rawScore - a.rawScore || b.filled - a.filled ||
         (final ? b.cost - a.cost : a.cost - b.cost);
       const next = [];
       for (const state of states) for (const option of slot.options) {
         if (state.cost + (option?.cost ?? 0) > ctx.config.maxCost) continue;
         const draft = nextGear(state, option);
         const raw = resultFor(ctx, team, draft.rates, draft.flats, bonus);
+        draft.quartz = fillOnly ? 0 : quartzProgress(ctx, team, raw, remaining, multiplier, scoreRoom);
         draft.score = fillOnly ? 0 : credits(team, raw, remaining, multiplier, scoreRoom);
         draft.extra = fillOnly ? 0 : credits(team, raw, remaining, multiplier);
         draft.rawScore = sum(raw);
@@ -603,7 +690,7 @@ function createBondEngine() {
     }));
   }
 
-  function teamTemplates(ctx, remaining, scoreRoom, fillOnly) {
+  function teamTemplates(ctx, remaining, scoreRoom, multiplier, fillOnly) {
     const fixed = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
     if (!open.length) return [fixed];
@@ -611,8 +698,14 @@ function createBondEngine() {
       .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]));
     const fixedCost = ctx.fixedCost;
     const groups = [...ctx.ownGroups, ...ctx.supportGroups];
+    const quartz = new Map();
     const estimates = new Map(pool.map(({person, i}) => {
       const estimate = estimateBondPerRun(person, ctx.quest.bond, groups);
+      if (ctx.optimizeQuartz && !fillOnly) {
+        const start = person.points + gained(ctx, remaining, i);
+        quartz.set(i, rewardProgress(person, start, start + Math.min(scoreRoom[i], estimate * multiplier),
+          person.points + ctx.initial[i]));
+      }
       const partyRate = (activeBond15(ctx, remaining, i) ? bond15Rate : 0) +
         (person.profiles.some((p) => p.stargazing) ? stargazingRate * Math.max(0, ctx.ownSlots - 1) : 0);
       const partyBoost = ctx.quest.bond * partyRate / 1000;
@@ -622,10 +715,13 @@ function createBondEngine() {
     const cheapest = (a, b) => a.person.cost - b.person.cost;
     const largestGap = (a, b) => scoreRoom[b.i] - scoreRoom[a.i];
     const priorities = ctx.config.mode === 'all' && !fillOnly ? ['cost', 'gap', 'earning'] : ['cost', 'gap'];
+    if (quartz.size) priorities.push('quartz');
     const preferExpensive = ctx.teamFocus === 'expensive';
     for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const priority of priorities) {
       const order = [...pool].sort((a, b) =>
         (priority === 'earning' ? Number(remaining[b.i] > 0) - Number(remaining[a.i] > 0) : 0) ||
+        (priority === 'quartz' ? quartz.get(b.i) / (1 + costBias * b.person.cost) -
+          quartz.get(a.i) / (1 + costBias * a.person.cost) : 0) ||
         (ctx.teamFocus === 'gap' && priority === 'gap' ? largestGap(a, b) : 0) ||
         estimates.get(b.i) / (1 + costBias * b.person.cost) - estimates.get(a.i) / (1 + costBias * a.person.cost) ||
         (priority === 'cost' ? cheapest(a, b) * (preferExpensive ? -1 : 1) : largestGap(a, b)) || a.person.id - b.person.id);
@@ -675,6 +771,7 @@ function createBondEngine() {
   }
 
   function teamMetrics(ctx, candidate, remaining, scoreRoom, multiplier, fillOnly) {
+    const quartz = fillOnly ? 0 : quartzProgress(ctx, candidate.members, candidate.raw, remaining, multiplier, scoreRoom);
     let score = credits(candidate.members, candidate.raw, remaining, multiplier, scoreRoom);
     if (ctx.lastTarget) {
       const {member, tea} = ctx.lastTarget;
@@ -686,11 +783,11 @@ function createBondEngine() {
     const extra = fillOnly ? 0 : credits(candidate.members, candidate.raw, remaining, multiplier);
     const earning = ctx.config.mode === 'all' && !fillOnly
       ? candidate.members.filter((member, pos) => member != null && remaining[member] > 0 && candidate.raw[pos] > 0).length : 0;
-    return {score, earning, extra, rawSum: sum(candidate.raw)};
+    return {quartz, score, earning, extra, rawSum: sum(candidate.raw)};
   }
 
   function metricsDiff(a, b) {
-    return a.score - b.score || a.earning - b.earning || a.extra - b.extra || a.rawSum - b.rawSum;
+    return a.quartz - b.quartz || a.score - b.score || a.earning - b.earning || a.extra - b.extra || a.rawSum - b.rawSum;
   }
 
   function fastSwapDraft(local, current, replacements, remaining) {
@@ -852,7 +949,7 @@ function createBondEngine() {
     let bestMetrics = null;
     for (const template of ctx.templates) {
       const local = {...ctx, ...template};
-      for (const team of teamTemplates(local, remaining, scoreRoom, fillOnly)) {
+      for (const team of teamTemplates(local, remaining, scoreRoom, multiplier, fillOnly)) {
         const grand = automaticGrandSlots(local, team);
         const candidate = optimizeGear(local, team, grand, remaining, scoreRoom, multiplier, fillOnly);
         if (!candidate) continue;
@@ -1013,9 +1110,7 @@ function createBondEngine() {
       let team = selectTeam(lastTarget ? {...selection, lastTarget} : selection, remaining, room, multiplier * horizon);
       if (policy && previousTeam && team) {
         const continued = scoreTeam(ctx, previousTeam, remaining);
-        const rate = multiplier * horizon;
-        const available = credits(continued.members, continued.raw, remaining, rate, room);
-        if (available > 0 && available >= policy.keep * credits(team.members, team.raw, remaining, rate, room)) team = continued;
+        if (canKeepTeam(ctx, continued, team, remaining, multiplier * horizon, room, policy.keep)) team = continued;
       }
       if (!team || credits(team.members, team.raw, remaining, multiplier, room) <= 0) { stalled = true; break; }
       if (useTea && credits(team.members, team.raw, remaining, multiplier, room) === credits(team.members, team.raw, remaining, 1, room)) {
@@ -1028,6 +1123,7 @@ function createBondEngine() {
         if (member == null || !team.raw[i] || !remaining[member]) return;
         const activeRoom = room[member] || remaining[member];
         const gainPerRun = team.raw[i] * multiplier;
+        repeats = Math.min(repeats, runsToQuartz(ctx, member, remaining, activeRoom, gainPerRun));
         if (policy) usefulRuns = Math.max(usefulRuns, Math.ceil(room[member] / gainPerRun));
         else repeats = Math.min(repeats, Math.max(1, Math.floor(activeRoom / gainPerRun)));
         const until15 = ctx.people[member].bond15Gap - gained(ctx, remaining, member);
@@ -1294,12 +1390,16 @@ function createBondEngine() {
       const span = Math.min(ctx.maxRuns - state.runs, tea ? state.tea : Infinity);
       let best;
       let bestScore = 0;
+      let bestQuartz = 0;
       for (const team of teams) {
         const scored = scoreTeam(ctx, team, state.remaining);
         const gain = credits(scored.members, scored.raw, state.remaining, multiplier * span, room);
-        if (gain > bestScore || gain > 0 && gain === bestScore && team === state.lastTeam) {
+        const quartz = quartzProgress(ctx, scored.members, scored.raw, state.remaining, multiplier * span, room);
+        if (quartz > bestQuartz || quartz === bestQuartz &&
+            (gain > bestScore || gain > 0 && gain === bestScore && team === state.lastTeam)) {
           best = team;
           bestScore = gain;
+          bestQuartz = quartz;
         }
       }
       if (!best) break;
@@ -1432,14 +1532,21 @@ function createBondEngine() {
       let best;
       for (const template of teams) {
         const team = scoreTeam(ctx, template, state.remaining);
-        const spans = new Set(team.members.flatMap((member, i) => member != null && room[member] && team.raw[i]
-          ? [Math.min(horizon, Math.ceil(room[member] / (team.raw[i] * multiplier)))] : []));
+        const spans = new Set();
+        team.members.forEach((member, i) => {
+          if (member == null || !room[member] || !team.raw[i]) return;
+          const perRun = team.raw[i] * multiplier;
+          spans.add(Math.min(horizon, Math.ceil(room[member] / perRun)));
+          const reward = runsToQuartz(ctx, member, state.remaining, room[member], perRun);
+          if (reward < horizon) spans.add(reward);
+        });
         for (const span of spans) {
           const gain = credits(team.members, team.raw, state.remaining, span * multiplier, room);
           const cost = template === state.lastTeam ? 0 : switchWeight;
+          const quartz = quartzProgress(ctx, team.members, team.raw, state.remaining, span * multiplier, room) / (span + cost);
           const score = gain / (span + cost);
-          if (!best || score > best.score || score === best.score && gain > best.gain) {
-            best = {team: template, runs: span, tea, score, gain};
+          if (!best || (quartz - best.quartz || score - best.score || gain - best.gain) > 0) {
+            best = {team: template, runs: span, tea, quartz, score, gain};
           }
         }
       }
@@ -1754,7 +1861,7 @@ function createBondEngine() {
   function fewerSwitches(ctx, baseline, extraRuns, progress) {
     const all = ctx.config.mode === 'all';
     const ceiling = Math.min(ctx.hardRunLimit, Number.MAX_SAFE_INTEGER, baseline.runs + extraRuns);
-    const rotation = {...ctx, maxRuns: ceiling, config: {...ctx.config, mode: 'all'},
+    const rotation = {...ctx, maxRuns: ceiling, optimizeQuartz: false, config: {...ctx.config, mode: 'all'},
       rotationGoals: all ? ctx.targets : ctx.initial.map((_, i) => gained(ctx, baseline.remaining, i))};
     const baselineSwitches = countSwitches(baseline.steps);
     const baselineComplete = completed(rotation, baseline);
@@ -1916,11 +2023,18 @@ function createBondEngine() {
           const rest = search(played.next, rounds - 1, tea - Number(useTea));
           if (!rest) return null;
           const effective = sum(played.gains.map(([, gain]) => gain));
-          const score = all ? rest.score + 1 : effective + rest.score;
+          const quartz = ctx.optimizeQuartz ? sum(played.gains.map(([id, gain]) => {
+            const i = ctx.personById.get(id);
+            const person = ctx.people[i];
+            const start = person.points + gained(ctx, remaining, i);
+            return quartzEarned(person, start, start + gain);
+          })) : 0;
+          const score = rest.score + (all ? 1 : ctx.optimizeQuartz ? quartz : effective);
           const quality = {earning: rest.earning + played.gains.length, effective: rest.effective + effective,
             filledServants: team.filledServants + rest.filledServants,
             filledCEs: team.filledCEs + rest.filledCEs, cost: team.cost + rest.cost};
-          const tie = (all ? quality.earning - best.earning || quality.effective - best.effective : 0) || compareFill(quality, best);
+          const tie = (all ? quality.earning - best.earning : 0) ||
+            ((all || ctx.optimizeQuartz) ? quality.effective - best.effective : 0) || compareFill(quality, best);
           if ((all ? score < best.score : score > best.score) ||
               Number.isFinite(score) && score === best.score && tie > 0) {
             best = {score, choice: {team, useTea, played, rest}, ...quality};
@@ -2197,14 +2311,14 @@ function createBondEngine() {
       }
       selected ??= selectTeam(teamCtx, remaining, scoreRoom, teamMultiplier);
       if (pool.length) {
-        let score = selected ? credits(selected.members, selected.raw, remaining, teamMultiplier, scoreRoom) : 0;
+        let metrics = selected ? teamMetrics(teamCtx, selected, remaining, scoreRoom, teamMultiplier, false) : null;
         for (const team of pool) {
           if (Date.now() >= deadline) break;
           const candidate = scoreTeam(ctx, team, remaining);
-          const gain = credits(candidate.members, candidate.raw, remaining, teamMultiplier, scoreRoom);
-          if (gain > score) {
+          const quality = teamMetrics(teamCtx, candidate, remaining, scoreRoom, teamMultiplier, false);
+          if (quality.score > 0 && (!metrics || (quality.quartz - metrics.quartz || quality.score - metrics.score) > 0)) {
             selected = candidate;
-            score = gain;
+            metrics = quality;
           }
         }
       }
@@ -2212,8 +2326,7 @@ function createBondEngine() {
         i == null || autoEligible[i] || ctx.templates[previous.formationIndex].slots[pos].servant);
       if (block && previous && selected && previousStillEligible) {
         const current = scoreTeam(ctx, previous, remaining);
-        const score = credits(current.members, current.raw, remaining, teamMultiplier, scoreRoom);
-        if (score > 0 && score >= keep * credits(selected.members, selected.raw, remaining, teamMultiplier, scoreRoom)) selected = current;
+        if (canKeepTeam(ctx, current, selected, remaining, teamMultiplier, scoreRoom, keep)) selected = current;
       }
       if (!selected || credits(selected.members, selected.raw, remaining, multiplier, scoreRoom) <= 0) { stalled = true; break; }
       const teaRoom = ctx.countGoals ? scoreRoom : available;
@@ -2238,6 +2351,7 @@ function createBondEngine() {
         const perRun = raw * multiplier;
         const nextThreshold = Math.min(active[i], needs[i] || active[i]);
         repeats = Math.min(repeats, Math.max(1, Math.ceil(nextThreshold / perRun)));
+        repeats = Math.min(repeats, runsToQuartz(ctx, i, remaining, active[i], perRun));
         const until15 = ctx.people[i].bond15Gap - gained(ctx, remaining, i);
         if (until15 > 0 && until15 <= active[i]) repeats = Math.min(repeats, Math.ceil(until15 / perRun));
       }
@@ -2311,7 +2425,8 @@ function createBondEngine() {
         const gap = rest(b) - rest(a);
         if (gap || !rest(a)) return gap || b.runs - a.runs || planCost(a) - planCost(b);
       }
-      return a.total - b.total || b.runs - a.runs || planCost(a) - planCost(b);
+      const quartz = ctx.optimizeQuartz ? planQuartz(a.ctx, a.remaining) - planQuartz(b.ctx, b.remaining) : 0;
+      return quartz || a.total - b.total || b.runs - a.runs || planCost(a) - planCost(b);
     }
     function allocate(strategy, maxUnused) {
       const allocation = lanternAllocation(ctx, selected, budget, strategy);
@@ -2408,7 +2523,7 @@ function createBondEngine() {
     const baselineSwitches = countSwitches(baseline.steps);
     const rotationGoals = ctx.countGoals ?? ctx.targets.map((goal, i) => Math.max(ctx.config.mode === 'all' ? goal : 0,
       gained(ctx, baseline.remaining, i), ctx.required[i]));
-    const rotation = {...ctx, maxRuns: ceiling, rotationGoals};
+    const rotation = {...ctx, maxRuns: ceiling, rotationGoals, optimizeQuartz: false};
     const goalUnavailable = rotationGoals.some((goal, i) => goal > ctx.initial[i]);
     const alreadyComplete = completed(rotation, baseline) && baseline.lanternPlan.complete;
     const search = {extraRuns: extra, ceiling, baselineSwitches, goalUnavailable, alternative: null,
@@ -2449,7 +2564,9 @@ function createBondEngine() {
       p.allowFixed15 && p.maxRank >= 10 && p.maxRank < 15 && valid(threshold(p, 15)));
     const bounds = lanternMode ? {} : objectiveBounds(ctx);
     const all = config.mode === 'all';
-    const reachedBound = (choice) => all ? choice.runs === bounds.lowerBound && completed(ctx, choice) : choice.total === bounds.upperBound;
+    const maxQuartz = ctx.optimizeQuartz && !lanternMode ? planQuartz(ctx, ctx.initial.map(() => 0)) : null;
+    const reachedBound = (choice) => all ? choice.runs === bounds.lowerBound && completed(ctx, choice) :
+      choice.total === bounds.upperBound && (maxQuartz == null || planQuartz(ctx, choice.remaining) === maxQuartz);
     let checked = null;
     let result;
     if (lanternMode) {
@@ -2464,8 +2581,11 @@ function createBondEngine() {
       if ((!checked || checked.noGoalWithinBudget) && !reachedBound(result) && !result.segmentLimitReached) {
         const gap = (choice) => sum(ctx.targets.map((target, i) => Math.max(0, target - gained(ctx, choice.remaining, i))));
         const planCost = (choice) => sum(choice.steps.map((step) => (step.runs || 1) * step.cost));
-        const compare = (candidate, best) => (all ? gap(best) - gap(candidate) : candidate.total - best.total) ||
-          best.runs - candidate.runs || planCost(candidate) - planCost(best);
+        const compare = (candidate, best) => {
+          const quartz = ctx.optimizeQuartz ? planQuartz(ctx, candidate.remaining) - planQuartz(ctx, best.remaining) : 0;
+          return (all ? gap(best) - gap(candidate) : quartz || candidate.total - best.total) ||
+            best.runs - candidate.runs || planCost(candidate) - planCost(best);
+        };
         if (result.steps.length) result = searchRotations(ctx, result, compare, reachedBound, progress);
         if (all && ctx.memory !== memoryLimits.low && !checked?.noGoalWithinBudget &&
             Number.isFinite(ctx.maxRuns) && bounds.lowerBound <= ctx.maxRuns && !completed(ctx, result)) {
@@ -2499,6 +2619,7 @@ function createBondEngine() {
       });
       const splitAfter = new Set(chosen.feeds?.flatMap(({afterRun, filledAfter}) => filledAfter == null ? [afterRun] : [afterRun, filledAfter]));
       return {...chosen, steps: annotateMilestones(ctx, mergeRows(chosen.steps, splitAfter)), switches: countSwitches(chosen.steps),
+        quartz: planQuartz(ctx, chosen.remaining),
         ap: chosen.runs * ctx.quest.ap, limit: Number.isFinite(limit) ? limit : null,
         eligible: ctx.eligible.filter(Boolean).length, shortfalls, lanterns: ctx.people.filter((p) => p.lantern).length,
         proven: Boolean((exactResult && !exactResult.noGoalWithinBudget || reachedBound(chosen)) && !ctx.unsupported.length && !ctx.missingThresholds.length),
@@ -2516,7 +2637,7 @@ function createBondEngine() {
   }
 
   return {readCapture, readCaptureText, plan, groupCEs, canDeploy, manualFormChoices, unlockedForms, costumeReleasedInCn, isSelectableCE,
-    ceEffectsForQuest, otherCEs};
+    ceEffectsForQuest, otherCEs, servantRarity};
 }
 
 if (typeof module !== 'undefined') module.exports = createBondEngine;

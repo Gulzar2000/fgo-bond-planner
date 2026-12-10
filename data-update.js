@@ -111,7 +111,7 @@ const plannerData = (() => {
           events: [rule.eventId, rule.script?.otherValidEventId].filter(Boolean), effects: bonuses,
         })) : [];
       });
-      return {id: p.id, no: p.collectionNo, name: name('svt_names', p.name), classId: p.classId, cnCostumeTrait,
+      return {id: p.id, no: p.collectionNo, name: name('svt_names', p.name), classId: p.classId, rarity: p.rarity, cnCostumeTrait,
         growth: p.bondGrowth ?? [], variants, eventTraits, ...(eventPassives.length ? {eventPassives} : {})};
     });
     const ces = list(data, 'craftEssences').filter((ce) => ce.collectionNo > 0 && ce.id !== 9408810).flatMap((ce) => {
