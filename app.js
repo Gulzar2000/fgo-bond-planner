@@ -33,7 +33,8 @@ const manualLanterns = new Map();
 const lanternCatchUpIds = new Set();
 const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
-const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern',
+const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern', 'optimize-quartz',
+  'rarity-1', 'rarity-2', 'rarity-3', 'rarity-4', 'rarity-5',
   'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
   'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'auto-lanterns-strategy', 'lantern-target'];
 const libraryFields = ['library-search', 'library-type', 'library-war'];
@@ -1004,6 +1005,7 @@ function syncMode() {
   $('lantern-target-label').hidden = !lanterns;
   $('lantern-target-note').hidden = !lanterns;
   $('lantern-target').disabled = !lanterns;
+  $('optimize-quartz').disabled = mode !== 'runs';
   $('level-label').firstChild.textContent = all ? '全员目标等级' : lanterns ? '自动换人羁绊上限' : '羁绊计分上限';
   syncSwitchSettings();
   clearResult();
@@ -1029,6 +1031,8 @@ function configFromForm() {
     mode, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
     runLimit: mode === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
     finishLanterns: mode !== 'lanterns' && $('lantern').checked,
+    servantRarities: [1, 2, 3, 4, 5].filter((rarity) => $(`rarity-${rarity}`).checked),
+    optimizeQuartz: $('optimize-quartz').checked && mode === 'runs',
     lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
     autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
     autoLanternStrategy: $('auto-lanterns-strategy').value,
@@ -1217,6 +1221,7 @@ function renderSelectedPlan(result) {
   const lantern = result.lanternPlan;
   const values = [[result.runs, '计划局数'], [result.ap, '消耗 AP'], [result.total, '有效羁绊'], [result.switches, '换队次数'],
     [result.steps.reduce((n, step) => n + (step.tea ? step.runs : 0), 0), '使用茶壶']];
+  if (result.quartz != null) values.push([result.quartz, '羁绊石头']);
   if (lanternMode) values.push([lantern.filled, `刷满梦火 / 目标 ${fmt(lantern.target)} 个`]);
   $('metrics').classList.toggle('with-lantern-goal', lanternMode);
   $('metrics').replaceChildren(...values.map(([value, label]) => {
