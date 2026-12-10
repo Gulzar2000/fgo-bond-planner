@@ -3,7 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {readCapture, readCaptureText, plan, groupCEs, ceEffectsForQuest, manualFormChoices} = require('./engine.js')();
+const {readCapture, readCaptureText, plan, groupCEs, ceEffectsForQuest, manualFormChoices, servantRarity} = require('./engine.js')();
 
 const growth = Array.from({length: 16}, (_, i) => (i + 1) * 100);
 const person = (id, traits = []) => ({id, no: id, name: `从者 ${id}`, growth, variants: {4: {cost: 1, traits}}});
@@ -18,6 +18,66 @@ const config = (patch = {}) => ({
   teaCount: 0, multiplier: 2, finishLanterns: true, frontBonus: false, eventBonus: true,
   exact: true, onlyCnSupport: true, grandMax: 0, supplementedCEs: [], excludedServants: [],
   slots: [{}, {}], ...patch,
+});
+
+test('quartz mode counts low-rarity and special-servant rewards at the correct bond levels', () => {
+  const fixtures = [
+    [{...person(1), rarity: 1}, 8, 0],
+    [{...person(1), rarity: 1}, 9, 1],
+    [{...person(2), rarity: 2}, 7, 0],
+    [{...person(2), rarity: 2}, 8, 1],
+    [{...person(2), rarity: 2}, 9, 1],
+    [person(1100100), 6, 2],
+    [person(800100), 6, 2],
+    [{...person(3), rarity: 5}, 10, 0],
+  ];
+  for (const [servant, level, quartz] of fixtures) {
+    const row = held(servant.id, growth[level - 1] - 1, level - 1);
+    const result = plan(catalog([servant]), account([row]), config({optimizeQuartz: true, runLimit: 1, slots: [{}]}));
+    assert.equal(result.quartz, quartz, `${servant.id} at Lv.${level}`);
+    assert.equal(result.runs, 1);
+  }
+  assert.equal(servantRarity(person(1100100)), 0);
+  assert.equal(servantRarity(person(800100)), 4);
+});
+
+test('quartz mode prefers a reachable reward when another servant starts exactly at a reward threshold', () => {
+  const data = catalog([101, 102].map((id) => ({...person(id), rarity: 5})));
+  const player = account([held(101, growth[5], 6), held(102, growth[5] - 1, 5)]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({optimizeQuartz: true, exact, runLimit: 1, slots: [{}]}));
+    assert.equal(result.quartz, 3);
+    assert.deepEqual(result.steps[0].members, [102]);
+    if (exact) assert.equal(result.proven, true);
+  }
+});
+
+test('exact quartz mode breaks a reward tie with effective bond', () => {
+  const data = catalog([101, 102].map((id) => ({...person(id), rarity: 5})));
+  const player = account([held(101, growth[8] - 1, 8, 9), held(102, growth[8] - 2, 8, 9)]);
+  const result = plan(data, player, config({optimizeQuartz: true, runLimit: 1, slots: [{}]}));
+  assert.equal(result.quartz, 3);
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.steps[0].members, [102]);
+});
+
+test('quartz mode respects bond caps and only counts dreamfire rewards reached by the plan', () => {
+  const servant = {...person(101), rarity: 5};
+  const data = catalog([servant]);
+  const player = account([held(101, growth[10] - 1, 10, 11)]);
+  const settings = config({optimizeQuartz: true, runLimit: 1, slots: [{servant: 101}], finishLanterns: false});
+  const capped = plan(data, player, settings);
+  assert.equal(capped.runs, 0);
+  assert.equal(capped.quartz, 0);
+  assert.equal(plan(data, player, {...settings, finishLanterns: true}).quartz, 30);
+  const manual = plan(data, account([held(101, growth[9], 10)]), {
+    ...settings, quest: {ap: 40, bond: 100}, manualLanterns: [{id: 101, maxLevel: 11, mustFinish: true}],
+  });
+  assert.equal(manual.lanternPlan.complete, true);
+  assert.deepEqual(manual.feeds, [{afterRun: 0, id: 101, level: 11, source: 'manual'}]);
+  assert.equal(manual.quartz, 30);
+  assert.equal(plan(data, player, {...settings, mode: 'all', level: 11}).quartz, 30);
+  assert.equal(plan(data, player, {...settings, finishLanterns: true, optimizeQuartz: false}).quartz, 30);
 });
 
 test('capture imports non-rounded account points and derives the unlocked level', () => {
@@ -232,11 +292,13 @@ test('a previously unlocked rank and a newly fed but unfinished rank do not coun
     manualLanterns: [{id: 1, maxLevel: 12}], slots: [{servant: 1}]});
   const short = plan(data, player, {...settings, apBudget: 120});
   assert.equal(short.lanternPlan.filled, 0);
+  assert.equal(short.quartz, 30);
   assert.equal(short.lanternPlan.complete, false);
   assert.deepEqual(short.feeds, [{afterRun: 2, id: 1, level: 12, source: 'manual'}]);
   const complete = plan(data, player, {...settings, apBudget: 240});
   assert.equal(complete.runs, 4);
   assert.equal(complete.lanternPlan.filled, 1);
+  assert.equal(complete.quartz, 60);
   assert.equal(complete.feeds[0].filledAfter, 4);
 });
 

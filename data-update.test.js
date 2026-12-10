@@ -7,7 +7,7 @@ const {compileTeam, compileQuests, questEventEffects} = require('./data-update')
 
 test('converts split Chaldea team data with signed traits, support suppression and timed CN costumes', () => {
   const servants = Array.from({length: 300}, (_, i) => ({
-    id: i + 1, collectionNo: i + 1, name: '从者', classId: 1, traits: [{id: 2780}], cost: 1,
+    id: i + 1, collectionNo: i + 1, name: '从者', classId: 1, rarity: 0, traits: [{id: 2780}], cost: 1,
   }));
   servants[0].profile = {costume: {10130: {id: 11, costumeCollectionNo: 1, name: '衣装'}}};
   servants[0].traitAdd = [{eventId: 7, limitCount: 11, trait: [{id: 202}]}];
@@ -26,6 +26,7 @@ test('converts split Chaldea team data with signed traits, support suppression a
   const cnCostumes = [{svtId: 800100, id: 11, openedAt: 1}, {svtId: 1, id: 11, openedAt: 307}];
   const pack = compileTeam(data, cnCostumes, '2026-12-04');
   const effect = {team: true, rate: 200, flat: 0, target: [-202], field: [9]};
+  assert.equal(pack.servants[0].rarity, 0);
   assert.deepEqual(pack.servants[0].variants[10130], {cost: 1, traits: [2780], costumeId: 11, name: '灵衣', cnOpensAt: 307});
   assert.deepEqual(pack.ces[0].variants[1], {own: [effect], support: []});
   assert.deepEqual(questEventEffects({event: 7, openedAt: 10, closedAt: 20}, pack.servants), {1: [effect]});

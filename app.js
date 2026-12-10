@@ -26,6 +26,9 @@ let formations = [{locked}];
 let activeFormation = 0;
 const manualPeople = new Map();
 const excludedServants = new Set();
+const exclusionRarities = new Set();
+const exclusionClasses = new Set();
+const exclusionClassId = (classId) => [33, 38, 40].includes(classId) ? 33 : classId;
 const supplementedCEs = new Set();
 let cePriorityKeys = [];
 const fixed15Ids = new Set();
@@ -34,7 +37,6 @@ const lanternCatchUpIds = new Set();
 const legacyCacheKey = 'fgo-bond-planner.settings.v1';
 const cacheKey = 'fgo-bond-planner.settings.v2';
 const questFields = ['quest-ap', 'quest-bond', 'mode', 'level', 'runs', 'ap', 'tea', 'multiplier', 'lantern', 'optimize-quartz',
-  'rarity-1', 'rarity-2', 'rarity-3', 'rarity-4', 'rarity-5',
   'cost', 'size', 'support', 'region', 'grand-max', 'grand-mode', 'front', 'event', 'exact', 'fewer-switches', 'switch-extra-runs',
   'filter-query', 'auto-lanterns', 'auto-lanterns-finish', 'auto-lanterns-strategy', 'lantern-target'];
 const libraryFields = ['library-search', 'library-type', 'library-war'];
@@ -142,6 +144,7 @@ function savePlannerCache(saveQuest = true) {
         ({...draft, locked: draft.locked.map((slot) => ({...slot}))})), activeFormation,
         recollectionGrandDefaults: presets.get(quest)?.mashPaladin ? true : undefined,
         fixed15Ids: [...fixed15Ids], excludedServants: [...excludedServants], supplementedCEs: [...supplementedCEs],
+        exclusionRarities: [...exclusionRarities], exclusionClasses: [...exclusionClasses],
         manualLanterns: [...manualLanterns.values()], lanternCatchUpIds: [...lanternCatchUpIds]});
     }
     localStorage.setItem(cacheKey, JSON.stringify({route: location.hash, quest, library: readFields(libraryFields),
@@ -182,6 +185,8 @@ function openQuestProfile(key) {
   lanternCatchUpIds.clear();
   supplementedCEs.clear();
   excludedServants.clear();
+  exclusionRarities.clear();
+  exclusionClasses.clear();
   $('quest').value = key;
   restoreFields(questFields.filter((id) => !phaseDefaults.has(id)), initialQuestFields);
   updateQuest();
@@ -202,6 +207,10 @@ function openQuestProfile(key) {
   for (const key of list(saved.supplementedCEs)) if (realCEExists(key)) supplementedCEs.add(key);
   for (const id of importedCardIds()) supplementedCEs.delete(`${id}:1`);
   for (const id of list(saved.excludedServants)) if (personInfo.has(id)) excludedServants.add(id);
+  for (const rank of list(saved.exclusionRarities)) if (Number.isInteger(rank) && rank >= 0 && rank <= 5) exclusionRarities.add(rank);
+  for (const id of list(saved.exclusionClasses).map(exclusionClassId)) {
+    if (catalog.servants.some((person) => exclusionClassId(person.classId) === id)) exclusionClasses.add(id);
+  }
   const defaultSize = Number($('size').value);
   const defaultSupport = Number(saved.fields?.support ?? availableSupport(presets.get(key)));
   const savedFormations = list(saved.formations).filter((draft) => Array.isArray(draft?.locked));
@@ -902,34 +911,90 @@ function ceDescription(ce, level, support = false) {
 
 const exclusionRows = new Map();
 
+function buildExclusionFilters() {
+  const classIds = [...new Set(catalog.servants.map(({classId}) => exclusionClassId(classId)))].sort((a, b) => a - b);
+  for (const [id, values, selection, labelFor] of [
+    ['exclusion-rarity', [5, 4, 3, 2, 1, 0], exclusionRarities, (rank) => `${rank}★`],
+    ['exclusion-class', classIds, exclusionClasses, (id) => globalThis.BOND_QUEST_CLASSES.icons[id]?.label ?? `职阶 ${id}`],
+  ]) {
+    $(id).replaceChildren(...[null, ...values].map((value) => {
+      const label = value == null ? '全部' : labelFor(value);
+      const button = element('button', label);
+      button.type = 'button';
+      button.dataset.filterValue = value ?? '';
+      if (id === 'exclusion-class' && value != null) {
+        const icon = classImage(value, 'exclusion-class-icon');
+        if (icon) {
+          button.setAttribute('aria-label', label);
+          button.replaceChildren(icon);
+        }
+      }
+      button.addEventListener('click', () => {
+        if (value == null) selection.clear();
+        else if (selection.has(value)) selection.delete(value);
+        else selection.add(value);
+        renderExclusions();
+        savePlannerCache();
+      });
+      return button;
+    }));
+  }
+}
+
+function visibleExclusions() {
+  const query = $('filter-query').value.trim().toLowerCase();
+  return (account?.servants ?? []).flatMap((person) => {
+    const data = personInfo.get(person.id);
+    if (!data) return [];
+    const rarity = engine.servantRarity(data);
+    const classId = exclusionClassId(data.classId);
+    if ((exclusionRarities.size && !exclusionRarities.has(rarity)) ||
+        (exclusionClasses.size && !exclusionClasses.has(classId))) return [];
+    const detail = `Lv.${person.rank}/${person.maxRank} · ${fmt(person.points)} 点`;
+    return `${data.name} ${person.id} ${detail}`.toLowerCase().includes(query)
+      ? [{id: person.id, name: data.name, detail, rarity, classId}] : [];
+  }).sort((a, b) => Number(excludedServants.has(b.id)) - Number(excludedServants.has(a.id)));
+}
+
+function setExclusions(ids, exclude) {
+  if (!ids.some((id) => excludedServants.has(id) !== exclude)) return;
+  cancelWork();
+  for (const id of ids) {
+    if (exclude) excludedServants.add(id);
+    else excludedServants.delete(id);
+  }
+  updateExclusionCount();
+  renderExclusions(true);
+  renderLanternSettings();
+  clearResult();
+  savePlannerCache();
+}
+
 function renderExclusions(preserveScroll = false) {
   const container = $('exclusions');
   const scrollTop = preserveScroll ? container.scrollTop : 0;
   const active = container.contains(document.activeElement) && document.activeElement.matches(':focus-visible')
     ? document.activeElement : null;
-  const query = $('filter-query').value.trim().toLowerCase();
-  const list = (account?.servants ?? [])
-    .map((person) => ({id: person.id, name: personInfo.get(person.id).name,
-      detail: `Lv.${person.rank}/${person.maxRank} · ${fmt(person.points)} 点`}))
-    .filter((entry) => `${entry.name} ${entry.id} ${entry.detail}`.toLowerCase().includes(query))
-    .sort((a, b) => Number(excludedServants.has(b.id)) - Number(excludedServants.has(a.id)));
+  for (const [id, selection] of [['exclusion-rarity', exclusionRarities], ['exclusion-class', exclusionClasses]]) {
+    for (const button of $(id).children) {
+      const value = button.dataset.filterValue;
+      button.setAttribute('aria-pressed', String(value === '' ? !selection.size : selection.has(Number(value))));
+    }
+  }
+  const list = visibleExclusions();
+  $('exclude-visible').disabled = $('include-visible').disabled = !list.length;
+  $('exclusion-matches').textContent = `显示 ${list.length} 位 · 已选 ${list.filter(({id}) => excludedServants.has(id)).length} 位`;
   const rows = list.map((entry) => {
     let label = exclusionRows.get(entry.id);
     const text = element('span', entry.name);
-    text.append(element('small', entry.detail));
+    const icon = classImage(entry.classId, 'servant-class-icon');
+    if (icon) text.prepend(icon);
+    text.append(element('small', entry.rarity == null ? entry.detail : `${entry.rarity}★ · ${entry.detail}`));
     if (!label) {
       label = element('label', '', 'check filter-row');
       const checkbox = element('input');
       checkbox.type = 'checkbox';
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) excludedServants.add(entry.id);
-        else excludedServants.delete(entry.id);
-        updateExclusionCount();
-        renderExclusions(true);
-        renderLanternSettings();
-        clearResult();
-        savePlannerCache();
-      });
+      checkbox.addEventListener('change', () => setExclusions([entry.id], checkbox.checked));
       label.append(checkbox, text, cardPortrait(`portraits/svt-${entry.id}.png`));
       exclusionRows.set(entry.id, label);
     } else {
@@ -1005,6 +1070,7 @@ function syncMode() {
   $('lantern-target-label').hidden = !lanterns;
   $('lantern-target-note').hidden = !lanterns;
   $('lantern-target').disabled = !lanterns;
+  $('optimize-quartz-label').hidden = mode !== 'runs';
   $('optimize-quartz').disabled = mode !== 'runs';
   $('level-label').firstChild.textContent = all ? '全员目标等级' : lanterns ? '自动换人羁绊上限' : '羁绊计分上限';
   syncSwitchSettings();
@@ -1031,8 +1097,7 @@ function configFromForm() {
     mode, level: numberIn('level'), maxCost: numberIn('cost'), apBudget: numberIn('ap'),
     runLimit: mode === 'runs' ? numberIn('runs') : null, teaCount: numberIn('tea'), multiplier: numberIn('multiplier'),
     finishLanterns: mode !== 'lanterns' && $('lantern').checked,
-    servantRarities: [1, 2, 3, 4, 5].filter((rarity) => $(`rarity-${rarity}`).checked),
-    optimizeQuartz: $('optimize-quartz').checked && mode === 'runs',
+    optimizeQuartz: mode === 'runs' && $('optimize-quartz').checked,
     lanternTarget: mode === 'lanterns' ? numberIn('lantern-target') : null,
     autoLanterns: numberIn('auto-lanterns') ?? 0, mustFinishAuto: $('auto-lanterns-finish').checked,
     autoLanternStrategy: $('auto-lanterns-strategy').value,
@@ -1219,11 +1284,11 @@ function renderSelectedPlan(result) {
   const all = resultConfig.mode === 'all';
   const lanternMode = resultConfig.mode === 'lanterns';
   const lantern = result.lanternPlan;
+  const feeds = result.feeds ?? [];
   const values = [[result.runs, '计划局数'], [result.ap, '消耗 AP'], [result.total, '有效羁绊'], [result.switches, '换队次数'],
     [result.steps.reduce((n, step) => n + (step.tea ? step.runs : 0), 0), '使用茶壶']];
-  if (result.quartz != null) values.push([result.quartz, '羁绊石头']);
   if (lanternMode) values.push([lantern.filled, `刷满梦火 / 目标 ${fmt(lantern.target)} 个`]);
-  $('metrics').classList.toggle('with-lantern-goal', lanternMode);
+  $('metrics').classList.toggle('with-six-metrics', values.length === 6);
   $('metrics').replaceChildren(...values.map(([value, label]) => {
     const tile = element('div', '', 'metric');
     tile.append(element('strong', fmt(value)), document.createTextNode(label));
@@ -1264,12 +1329,18 @@ function renderSelectedPlan(result) {
     element('p', `${personName(p.id)} · ${fmt(p.gap)} 点${p.lockedCap ? ' · 需解锁羁绊上限' : ''}`, 'filter-row note')));
   let runs = 0;
   const feedNotes = new Map();
-  for (const feed of result.feeds ?? []) {
+  const feedTimes = new Map();
+  for (const feed of feeds) {
     if (!feedNotes.has(feed.afterRun)) feedNotes.set(feed.afterRun, []);
     const when = feed.afterRun === 0 ? '开打前' : `第 ${fmt(feed.afterRun)} 局后`;
     feedNotes.get(feed.afterRun).push(element('p', `${when}，给${personName(feed.id)}喂 1 个梦火（解锁 Lv.${feed.level}）`, 'note stage-note lantern-feed'));
+    if (!feedTimes.has(feed.id)) feedTimes.set(feed.id, []);
+    feedTimes.get(feed.id).push(when);
   }
-  if (lanternMode) for (const feed of result.feeds ?? []) {
+  $('result-lantern-total').textContent = `${fmt(feeds.length)}（${fmt(lantern?.filled ?? 0)}）`;
+  $('result-quartz-total').textContent = fmt(result.quartz);
+  $('result-lantern-servants').textContent = [...feedTimes].map(([id, times]) => `${personName(id)}（${times.join('、')}）`).join('\n') || '无';
+  if (lanternMode) for (const feed of feeds) {
     if (feed.filledAfter == null) continue;
     if (!feedNotes.has(feed.filledAfter)) feedNotes.set(feed.filledAfter, []);
     feedNotes.get(feed.filledAfter).unshift(element('p', `${personName(feed.id)}刷满 Lv.${feed.level}，完成 1 个梦火`, 'note stage-note lantern-fill'));
@@ -1307,9 +1378,11 @@ function renderSelectedPlan(result) {
       const wasSupport = previous?.supportIndex === pos;
       const priorId = previous?.members[pos] ?? null;
       if (id == null && !isSupport && priorId == null && !wasSupport) continue;
+      const grand = step.grand.includes(pos);
       const row = element('tr');
       const cardCell = element('td');
       for (let index = 0; index < 2; index++) {
+        if (index === 1 && !grand) continue;
         const ce = step.cards[pos]?.[index];
         const prior = previous?.cards[pos]?.[index];
         if (!ce && !prior) continue;
@@ -1321,7 +1394,6 @@ function renderSelectedPlan(result) {
         cardCell.append(stageValue(element('span', `${index ? '冠位 · ' : ''}${card}`, 'stage-card'), changed));
       }
       if (!cardCell.childNodes.length) cardCell.textContent = '—';
-      const grand = step.grand.includes(pos);
       const wearer = `${isSupport ? '助战' : id == null ? '空位' : personName(id)}${grand ? '〔冠位〕' : ''}`;
       const nameCell = element('td');
       const name = stageValue(element('span'), previous && (id !== priorId || isSupport !== wasSupport || grand !== previous.grand.includes(pos)));
@@ -1520,6 +1592,7 @@ fillChoices($('level'), Array.from({length: 16}, (_, i) => option(i + 1, `Lv.${i
 syncSwitchSettings();
 updateQuest();
 const initialQuestFields = readFields(questFields);
+buildExclusionFilters();
 updateExclusionCount();
 renderExclusions();
 renderCEPool();
@@ -1555,9 +1628,11 @@ $('add-ce').addEventListener('click', addCE);
 $('add-lantern-servant').addEventListener('click', pickLanternServant);
 $('lantern-catch-up-select-all').addEventListener('click', selectAllLanternCatchUp);
 $('filter-query').addEventListener('input', () => { renderExclusions(); savePlannerCache(); });
+$('exclude-visible').addEventListener('click', () => setExclusions(visibleExclusions().map(({id}) => id), true));
+$('include-visible').addEventListener('click', () => setExclusions(visibleExclusions().map(({id}) => id), false));
 $('planner').addEventListener('submit', calculate);
 $('planner').addEventListener('input', (event) => {
-  if (event.target.id === 'filter-query' || event.target.id === 'formation-select') return;
+  if (event.target.id === 'filter-query' || event.target.id === 'formation-select' || $('exclusions').contains(event.target)) return;
   if (worker) { cancelWork(); $('working').textContent = '设置已变更，请重新计算。'; }
   clearResult();
   savePlannerCache();
