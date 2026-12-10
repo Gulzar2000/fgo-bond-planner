@@ -466,6 +466,20 @@ summary span {
 .results-heading, .result-export-actions { flex-wrap: wrap; }
 #export-status { margin-bottom: 12px; }
 
+.back-to-top {
+  position: fixed;
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  box-shadow: 0 2px 8px #19293b40;
+  font-size: 24px;
+  line-height: 1;
+}
+
 .results-snapshot {
   width: 960px;
   margin: 0;

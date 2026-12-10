@@ -1209,6 +1209,10 @@ function runCalculation(config) {
 
 const personName = (id) => personInfo.get(id)?.name ?? `${id}`;
 
+function syncBackToTop() {
+  $('back-to-top').hidden = $('result').hidden || window.scrollY <= 0;
+}
+
 function showPlannerTab(results, scroll = false) {
   const showResults = Boolean(results && result);
   $('planner-input').hidden = showResults;
@@ -1216,6 +1220,7 @@ function showPlannerTab(results, scroll = false) {
   $('team-tab').setAttribute('aria-pressed', String(!showResults));
   $('results-tab').setAttribute('aria-pressed', String(showResults));
   if (scroll) window.scrollTo(0, 0);
+  syncBackToTop();
 }
 
 function visiblePlan() { return showingFewer ? result?.switchSearch?.alternative : result; }
@@ -1606,6 +1611,12 @@ for (const name of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener
 });
 $('team-tab').addEventListener('click', () => showPlannerTab(false, true));
 $('results-tab').addEventListener('click', () => showPlannerTab(true, true));
+window.addEventListener('scroll', syncBackToTop, {passive: true});
+$('back-to-top').addEventListener('click', () => {
+  $('results-tab').focus({preventScroll: true});
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  window.scrollTo({top: 0, behavior: reduceMotion ? 'auto' : 'smooth'});
+});
 $('mode').addEventListener('change', syncMode);
 $('fewer-switches').addEventListener('change', syncSwitchSettings);
 $('formation-select').addEventListener('change', () => {
