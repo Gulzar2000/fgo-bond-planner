@@ -1516,7 +1516,7 @@ function saveCsv() {
     const safe = /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
     return `"${safe.replaceAll('"', '""')}"`;
   };
-  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队', '本段到达等级', '战斗形象', '礼装形象条件']];
+  const rows = [['起始局', '结束局', '位置', '从者', '普通礼装', '冠位礼装', '有效羁绊', '茶壶', '本段达标', '本段升至 Lv.15', '编队', '本段到达等级', '战斗形象', '礼装形象条件', '从者ID', '职阶']];
   let end = 0;
   for (const step of result.steps) {
     const start = end + 1;
@@ -1526,12 +1526,15 @@ function saveCsv() {
     step.members.forEach((id, i) => {
       const isSupport = step.supportIndex === i;
       if (id == null && !isSupport) return;
+      const classId = !isSupport ? personInfo.get(id)?.classId : null;
+      const classLabel = classId != null ? (globalThis.BOND_QUEST_CLASSES?.icons?.[classId]?.label ?? '') : '';
       rows.push([step.runs ? start : '', step.runs ? end : '', i + 1, isSupport ? '助战' : personName(id), ...step.cards[i].map((ce) =>
         ce ? `${ce.name}${variantText(ce.level)}` : ''), gains.get(id) ?? 0, step.tea ? '使用' : '',
         step.reached.includes(id) ? `Lv.${resultConfig.level}` : '', step.reached15.includes(id) ? 'Lv.15' : '', `编队 ${step.formationIndex + 1}`,
         (milestones.get(id) ?? []).map((level) => `Lv.${level}`).join(' / '), step.formLabels[i],
         step.formCoverage[i].map(({card, level, role, forms}) => `${card}${variantText(level)} · ${role === 'wearer' ? '佩戴条件' : '受益形象'} · ${forms
-          .map(({name, unlocked}) => unlocked ? name : `${name}（未解锁）`).join('、')}`).join(' / ')]);
+          .map(({name, unlocked}) => unlocked ? name : `${name}（未解锁）`).join('、')}`).join(' / '),
+        isSupport ? '' : (id ?? ''), classLabel]);
     });
   }
   const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
