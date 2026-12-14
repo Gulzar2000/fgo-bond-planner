@@ -3,7 +3,7 @@
 在 [GitHub Releases](https://github.com/Gulzar2000/fgo-bond-planner/releases/latest) 下载对应版本。
 
 - **PC 离线版**：完整解压 ZIP，用 Edge 或 Chrome 打开 `index.html`。Windows 也可双击 `Open Planner.cmd`。需要更新程序时，在原目录双击 `Update Planner.cmd`，成功后重新打开页面。保持原目录、浏览器和浏览器配置可继续使用已有设置。
-- **Android 版**：下载并安装 APK，支持 Android 8.0 及以上。应用打开后会在后台查询新版，也可以点页首的「检查程序更新」。有新版时选择下载，再按系统提示覆盖安装。首次从应用内安装时，Android 可能要求允许此应用安装未知来源应用。
+- **Android 版**：下载并安装 APK，支持 Android 8.0 及以上。应用打开后会在后台查询新版，也可以点页首的「检查程序更新」。有新版时选择下载，再按系统提示覆盖安装。从 v1.14.3 起，也可点击更新提示下方或弹窗中的「GitHub 下载」，通过浏览器下载对应版本的 APK。首次从应用内安装时，Android 可能要求允许此应用安装未知来源应用。
 
 两端均可离线打开、导入抓包和计算。程序更新和在线资料刷新需要联网。已有旧版的用户首次启用程序更新时，Windows 用户可将完整 ZIP 解压到原目录并覆盖，Android 用户可手动下载 APK 覆盖安装。
 

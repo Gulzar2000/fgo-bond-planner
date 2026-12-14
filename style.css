@@ -65,6 +65,16 @@ body {
   overflow-wrap: anywhere;
 }
 
+#app-update-github:not([hidden]) {
+  display: block;
+  background: transparent;
+  border: 0;
+  color: #b4ece1;
+  padding: 8px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .brand-mark {
   display: grid;
   place-items: center;

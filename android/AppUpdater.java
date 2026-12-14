@@ -78,11 +78,21 @@ final class AppUpdater {
             new AlertDialog.Builder(activity)
                     .setTitle("程序更新 " + release.version)
                     .setMessage(release.notes.isEmpty() ? "下载后由 Android 确认覆盖安装。" : release.notes)
+                    .setNeutralButton("GitHub 下载", (dialog, item) -> openGitHubDownload())
                     .setNegativeButton("取消", null)
                     .setPositiveButton("下载并安装", (dialog, item) -> download(release))
                     .show();
         } else {
             check(true);
+        }
+    }
+
+    void openGitHubDownload() {
+        if (closed || available == null) return;
+        try {
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(available.url)));
+        } catch (android.content.ActivityNotFoundException | SecurityException error) {
+            android.widget.Toast.makeText(activity, "无法打开链接，请使用应用内下载。", android.widget.Toast.LENGTH_LONG).show();
         }
     }
 

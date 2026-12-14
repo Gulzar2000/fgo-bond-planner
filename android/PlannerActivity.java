@@ -167,6 +167,11 @@ public final class PlannerActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openGitHubDownload() {
+            runOnUiThread(updater::openGitHubDownload);
+        }
+
+        @JavascriptInterface
         public int availableMemoryMb() {
             ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
             if (manager == null) return -1;
