@@ -71,6 +71,18 @@ function cardPortrait(src) {
   return preview;
 }
 
+function stagePortrait(key) {
+  const preview = cardPortrait(`portraits/${key}.png`);
+  preview.classList.add('stage-portrait');
+  preview.dataset.portraitKey = key;
+  preview.firstElementChild.addEventListener('error', () => preview.remove(), {once: true});
+  return preview;
+}
+
+function syncResultAvatars() {
+  $('result').classList.toggle('hide-result-avatars', !$('show-result-avatars').checked);
+}
+
 function classImage(classId, className = '') {
   const info = globalThis.BOND_QUEST_CLASSES.icons[classId];
   if (!info) return null;
@@ -148,7 +160,8 @@ function savePlannerCache(saveQuest = true) {
         manualLanterns: [...manualLanterns.values()], lanternCatchUpIds: [...lanternCatchUpIds]});
     }
     localStorage.setItem(cacheKey, JSON.stringify({route: location.hash, quest, library: readFields(libraryFields),
-      account, accountDemo, cePriorityKeys, manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
+      showResultAvatars: $('show-result-avatars').checked, account, accountDemo, cePriorityKeys,
+      manualPeople: [...manualPeople.values()], profiles: Object.fromEntries(questProfiles)}));
     $('cache-warning').hidden = true;
     $('active-cache-badge').hidden = !questProfiles.has(quest);
   } catch {
@@ -171,6 +184,8 @@ function restorePlannerCache(saved) {
     Boolean(saved.accountDemo));
   }
   restoreFields(libraryFields, saved.library);
+  if (typeof saved.showResultAvatars === 'boolean') $('show-result-avatars').checked = saved.showResultAvatars;
+  syncResultAvatars();
 }
 
 function openQuestProfile(key) {
@@ -1431,18 +1446,23 @@ function renderSelectedPlan(result) {
         const rate = isSupport && effects.length && effects.every((e) => e.team && !e.event && !e.field?.length && !e.target?.length && !e.groups?.length && !e.wearer?.length && !e.wearerTrait)
           ? effects.reduce((total, effect) => total + effect.rate, 0) : 0;
         const card = ce ? `${ce.name}${variantText(ce.level)}${rate ? ` · 助战 +${rate / 10}%` : ''}` : '—';
-        cardCell.append(stageValue(element('span', `${index ? '冠位 · ' : ''}${card}`, 'stage-card'), changed));
+        const cardRow = element('div', '', 'stage-card-row');
+        cardRow.append(stageValue(element('span', `${index ? '冠位 · ' : ''}${card}`, 'stage-card'), changed));
+        if (ce && ce.id > 0 && !ce.other && ceInfo.has(ce.id)) cardRow.append(stagePortrait(`ce-${ce.id}`));
+        cardCell.append(cardRow);
       }
       if (!cardCell.childNodes.length) cardCell.textContent = '—';
       const wearer = `${isSupport ? '助战' : id == null ? '空位' : personName(id)}${grand ? '〔冠位〕' : ''}`;
       const nameCell = element('td');
+      const entry = element('div', '', 'stage-entry');
+      const entryText = element('div', '', 'stage-entry-text');
       const name = stageValue(element('span'), previous && (id !== priorId || isSupport !== wasSupport || grand !== previous.grand.includes(pos)));
       const icon = !isSupport && classImage(personInfo.get(id)?.classId, 'servant-class-icon');
       if (icon) name.append(icon);
       name.append(document.createTextNode(wearer));
-      nameCell.append(name);
+      entryText.append(name);
       if (step.formLabels[pos]) {
-        nameCell.append(stageValue(element('span', `${step.formLabels[pos]} · COST ${step.servantCosts[pos]}`, 'stage-form'),
+        entryText.append(stageValue(element('span', `${step.formLabels[pos]} · COST ${step.servantCosts[pos]}`, 'stage-form'),
           previous && step.forms[pos] !== previous.forms[pos]));
       }
       for (const {card, level, role, forms} of step.formCoverage[pos] ?? []) {
@@ -1453,8 +1473,11 @@ function renderSelectedPlan(result) {
           if (!unlocked) item.classList.add('stage-form-locked');
           line.append(item);
         }
-        nameCell.append(line);
+        entryText.append(line);
       }
+      entry.append(entryText);
+      if (!isSupport && id != null) entry.append(stagePortrait(`svt-${id}`));
+      nameCell.append(entry);
       row.append(element('td', String(pos + 1)), nameCell, cardCell,
         element('td', gains.has(id) ? `+${fmt(gains.get(id))}` : '—'));
       body.append(row);
@@ -1545,12 +1568,104 @@ function saveCsv() {
   downloadBlob(new Blob([csv], {type: 'text/csv;charset=utf-8'}), '羁绊轮换.csv');
 }
 
-function captureResult() {
+const portraitDataCache = new Map();
+let portraitCanvasTainted = false;
+let portraitBundlePromise = null;
+
+function loadPortraitBundle() {
+  if (globalThis.BOND_PORTRAIT_DATA) return Promise.resolve(globalThis.BOND_PORTRAIT_DATA);
+  if (!portraitBundlePromise) {
+    portraitBundlePromise = new Promise((resolve) => {
+      const script = element('script');
+      script.src = 'portrait-data.js';
+      script.onload = () => resolve(globalThis.BOND_PORTRAIT_DATA ?? null);
+      script.onerror = () => resolve(null);
+      document.head.append(script);
+    });
+  }
+  return portraitBundlePromise;
+}
+
+async function encodePortraitFromFile(key) {
+  const image = new Image();
+  image.src = `portraits/${key}.png`;
+  await image.decode();
+  const size = 64;
+  const canvas = element('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  canvas.getContext('2d').drawImage(image, 0, 0, size, size);
+  return canvas.toDataURL('image/jpeg', 0.88);
+}
+
+async function resolvePortraitData(keys) {
+  const resolved = new Map();
+  const pending = [];
+  for (const key of keys) {
+    if (portraitDataCache.has(key)) {
+      const cached = portraitDataCache.get(key);
+      if (cached) resolved.set(key, cached);
+    } else {
+      pending.push(key);
+    }
+  }
+  if (!pending.length) return resolved;
+
+  const remaining = [];
+  if (!portraitCanvasTainted) {
+    await Promise.all(pending.map(async (key) => {
+      if (portraitCanvasTainted) { remaining.push(key); return; }
+      try {
+        const dataUrl = await encodePortraitFromFile(key);
+        portraitDataCache.set(key, dataUrl);
+        resolved.set(key, dataUrl);
+      } catch (error) {
+        if (error?.name === 'SecurityError') {
+          portraitCanvasTainted = true;
+          remaining.push(key);
+        } else {
+          portraitDataCache.set(key, null);
+        }
+      }
+    }));
+  } else {
+    remaining.push(...pending);
+  }
+
+  if (remaining.length) {
+    const bundle = await loadPortraitBundle();
+    for (const key of remaining) {
+      const b64 = bundle?.[key];
+      const dataUrl = b64 ? `data:image/jpeg;base64,${b64}` : null;
+      portraitDataCache.set(key, dataUrl);
+      if (dataUrl) resolved.set(key, dataUrl);
+    }
+  }
+  return resolved;
+}
+
+async function captureResult() {
   const snapshot = $('result').cloneNode(true);
   snapshot.classList.add('results-snapshot');
   snapshot.querySelectorAll('[hidden], .result-export-actions, #export-status, .stage-mark').forEach((node) => node.remove());
   snapshot.querySelectorAll('details').forEach((node) => { node.open = true; });
-  // SVG images cannot load external assets, and local file images cannot be read back from a canvas.
+  const portraitUrls = new Map();
+  if ($('show-result-avatars').checked) {
+    const portraitNodes = [...snapshot.querySelectorAll('.stage-portrait[data-portrait-key]')];
+    const resolved = await resolvePortraitData(new Set(portraitNodes.map((node) => node.dataset.portraitKey)));
+    for (const node of portraitNodes) {
+      const dataUrl = resolved.get(node.dataset.portraitKey);
+      if (dataUrl) {
+        node.replaceChildren();
+        portraitUrls.set(node, dataUrl);
+      } else {
+        node.remove();
+      }
+    }
+  } else {
+    snapshot.querySelectorAll('.stage-portrait').forEach((node) => node.remove());
+  }
+  // SVG images cannot load external assets; replace remaining class icons with text labels.
   snapshot.querySelectorAll('img').forEach((image) => image.replaceWith(element('span', image.alt, 'snapshot-class')));
 
   const staging = element('div');
@@ -1566,22 +1681,37 @@ function captureResult() {
     const originalElements = [snapshot, ...snapshot.querySelectorAll('*')];
     const copiedElements = [copy, ...copy.querySelectorAll('*')];
     const rules = new Map();
+    const portraitRules = new Map();
     const properties = ['display', 'box-sizing', 'width', 'min-width', 'max-width', 'min-height', 'margin', 'padding',
       'background-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-radius', 'box-shadow',
       'color', 'font-family', 'font-size', 'font-weight', 'font-variant-numeric', 'line-height',
       'text-align', 'white-space', 'vertical-align', 'overflow-wrap', 'border-collapse', 'table-layout', 'list-style-type',
-      'grid-template-columns', 'flex-wrap', 'gap', 'align-items', 'justify-content', 'justify-items'];
+      'grid-template-columns', 'flex-wrap', 'flex-grow', 'flex-shrink', 'flex-basis', 'gap', 'align-items', 'justify-content', 'justify-items'];
     originalElements.forEach((node, i) => {
       const computed = getComputedStyle(node);
-      const rule = properties.flatMap((property) => {
+      const parts = properties.flatMap((property) => {
         const value = computed.getPropertyValue(property);
         return value ? [`${property}:${value}`] : [];
-      }).join(';');
+      });
+      const dataUrl = portraitUrls.get(node);
+      if (dataUrl) {
+        const computedHeight = computed.getPropertyValue('height');
+        if (computedHeight) parts.push(`height:${computedHeight}`);
+        parts.push('overflow:hidden');
+      }
+      const rule = parts.join(';');
       if (!rules.has(rule)) rules.set(rule, `s${rules.size}`);
-      copiedElements[i].className = rules.get(rule);
+      let className = rules.get(rule);
+      if (dataUrl) {
+        if (!portraitRules.has(dataUrl)) portraitRules.set(dataUrl, `p${portraitRules.size}`);
+        className += ` ${portraitRules.get(dataUrl)}`;
+      }
+      copiedElements[i].className = className;
       copiedElements[i].removeAttribute('id');
+      copiedElements[i].removeAttribute('data-portrait-key');
     });
-    const style = [...rules].map(([rule, name]) => `.${name}{${rule}}`).join('');
+    const style = [...rules].map(([rule, name]) => `.${name}{${rule}}`).join('') +
+      [...portraitRules].map(([dataUrl, name]) => `.${name}{background-image:url("${dataUrl}");background-size:contain;background-position:center;background-repeat:no-repeat}`).join('');
     const markup = new XMLSerializer().serializeToString(copy);
     const content = `<foreignObject width="${width}" height="${height}">
       <div xmlns="http://www.w3.org/1999/xhtml"><style>${style}</style>${markup}</div></foreignObject>`;
@@ -1599,7 +1729,7 @@ async function saveScreenshot() {
   status.hidden = false;
   status.textContent = '正在生成截图…';
   try {
-    const {content, width, height} = captureResult();
+    const {content, width, height} = await captureResult();
     // Keep long plans within typical WebView canvas dimension and memory limits.
     const scale = Math.min(1.5, 16384 / height, Math.sqrt(16000000 / (width * height)));
     const canvas = element('canvas');
@@ -1633,6 +1763,7 @@ $('cost').value = catalog.maxCost;
 fillChoices($('size'), Array.from({length: 6}, (_, i) => option(i + 1, `${i + 1} 位`)), 6);
 fillChoices($('level'), Array.from({length: 16}, (_, i) => option(i + 1, `Lv.${i + 1}`)), 10);
 syncSwitchSettings();
+syncResultAvatars();
 updateQuest();
 const initialQuestFields = readFields(questFields);
 buildExclusionFilters();
@@ -1687,5 +1818,6 @@ $('planner').addEventListener('input', (event) => {
   savePlannerCache();
 });
 $('cancel').addEventListener('click', () => { cancelWork(); $('working').textContent = '已停止计算。'; });
+$('show-result-avatars').addEventListener('change', () => { syncResultAvatars(); savePlannerCache(false); });
 $('export').addEventListener('click', saveCsv);
 $('export-screenshot').addEventListener('click', saveScreenshot);

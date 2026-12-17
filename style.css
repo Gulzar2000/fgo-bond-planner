@@ -295,7 +295,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visi
   padding: 0!important;
 }
 
-.actions:focus-within label {
+.import-panel .actions:focus-within label {
   outline: 2px solid #197a70;
   outline-offset: 2px;
 }
@@ -501,6 +501,22 @@ summary span {
 }
 
 .results-heading, .result-export-actions { flex-wrap: wrap; }
+.result-avatar-toggle {
+  align-items: center;
+  gap: 6px;
+  min-height: 37px;
+  padding: 6px 11px;
+  border: 1px solid #bdcbd0;
+  border-radius: 8px;
+  background: white;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.result-avatar-toggle input { margin: 0; }
+.result-avatar-toggle:hover { background: #f5f8f8; }
+#result.hide-result-avatars .stage-portrait { display: none; }
 #export-status { margin-bottom: 12px; }
 
 .back-to-top {
@@ -527,6 +543,12 @@ summary span {
 .results-snapshot .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .results-snapshot .check-list { max-height: none; overflow: visible; }
 .results-snapshot .snapshot-class { color: var(--muted); margin-inline-end: 5px; }
+.results-snapshot .stage-portrait { flex: 0 0 40px; width: 40px; height: 40px; }
+.results-snapshot .stage-entry, .results-snapshot .stage-card-row { gap: 8px; }
+.results-snapshot .stage td, .results-snapshot .stage th { padding-inline: 6px; }
+.results-snapshot .stage th:first-child { width: 3.5rem; }
+.results-snapshot .stage th:nth-child(2) { width: 44%; }
+.results-snapshot .stage th:last-child { width: 7rem; }
 
 .metrics {
   display: grid;
@@ -637,14 +659,41 @@ summary span {
   background: #eef8f5;
 }
 
+.stage-entry,
+.stage-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-entry-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stage-card-row + .stage-card-row {
+  margin-top: 4px;
+}
+
 .stage-card {
   display: block;
   width: fit-content;
   max-width: 100%;
 }
 
+.stage-card-row .stage-card {
+  min-width: 0;
+}
+
 .stage-card + .stage-card {
   margin-top: 3px;
+}
+
+.stage-portrait {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
 }
 
 .stage-form {
@@ -700,7 +749,7 @@ summary span {
 .stage th,.stage td {
   padding: 6px;
   border-bottom: 1px solid #e5ecee;
-  vertical-align: top;
+  vertical-align: middle;
   overflow-wrap: anywhere;
 }
 
@@ -1000,5 +1049,8 @@ summary span {
     padding-inline: 3px;
   }
   .stage th:first-child { width: 2.5rem; }
+  .stage th:nth-child(2) { width: 40%; }
   .stage th:last-child { width: 4.4rem; }
+  .stage-entry, .stage-card-row { gap: 4px; }
+  .stage-portrait { flex-basis: 28px; width: 28px; height: 28px; }
 }

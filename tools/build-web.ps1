@@ -11,7 +11,7 @@ $work = Join-Path $project ('.build/web-' + [Guid]::NewGuid().ToString('N'))
 $source = Join-Path $work 'fgo-bond-planner-web'
 [IO.Directory]::CreateDirectory($source) | Out-Null
 try {
-    foreach ($name in @('index.html', 'style.css', 'catalog.js', 'quest-index.js', 'quest-classes.js', 'engine.js',
+    foreach ($name in @('index.html', 'style.css', 'catalog.js', 'quest-index.js', 'quest-classes.js', 'portrait-data.js', 'engine.js',
             'data-update.js', 'app-update.js', 'app.js', 'quests.js', 'LICENSE', 'README.md', 'Open Planner.cmd',
             'Update Planner.cmd', 'Update Planner.ps1')) {
         Copy-Item -LiteralPath (Join-Path $project $name) -Destination $source

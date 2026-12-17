@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $repository = 'Gulzar2000/fgo-bond-planner'
 $versionFile = Join-Path $PSScriptRoot 'version.txt'
-$files = @('index.html', 'style.css', 'catalog.js', 'quest-index.js', 'quest-classes.js', 'engine.js',
+$files = @('index.html', 'style.css', 'catalog.js', 'quest-index.js', 'quest-classes.js', 'portrait-data.js', 'engine.js',
     'data-update.js', 'app-update.js', 'app.js', 'quests.js', 'LICENSE', 'README.md', 'Open Planner.cmd',
     'Update Planner.cmd', 'Update Planner.ps1')
 
