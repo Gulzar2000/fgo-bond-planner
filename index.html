@@ -190,9 +190,11 @@
           <label class="check result-avatar-toggle"><input type="checkbox" id="show-result-avatars" checked>显示头像</label>
           <button type="button" id="export">导出 CSV</button>
           <button type="button" id="export-screenshot">导出截图</button>
+          <button type="button" id="clear-result">清除结果</button>
         </div>
       </div>
       <p class="note result-quest" id="result-quest"></p>
+      <p class="result-stale" id="result-stale" role="status" hidden>当前编成或账号设置已变更，下方显示的是上次缓存的计算结果，可返回编成页重新计算。</p>
       <p class="note" id="export-status" role="status" hidden></p>
       <div id="plan-choice" class="plan-choice" role="group" aria-label="对照方案" hidden></div>
       <p id="switch-search-note" class="note" hidden></p>

@@ -3,7 +3,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {compileTeam, compileQuests, questEventEffects} = require('./data-update');
+const {
+  compileTeam, compileQuests, questEventEffects,
+  packResultConfig, normalizeStages, packResultRecord, isValidResultRecord, hashFingerprint,
+} = require('./data-update');
 
 test('converts split Chaldea team data with signed traits, support suppression and timed CN costumes', () => {
   const servants = Array.from({length: 300}, (_, i) => ({
@@ -48,4 +51,64 @@ test('updates repeatable phases while retaining complete bundled rules when only
   assert.equal(pack.phases[0].bond, 1234);
   assert.equal(pack.phases[0].ap, 30);
   assert.deepEqual(pack.classes['1/2'], [1]);
+});
+
+test('packs, validates and normalizes cached result records', () => {
+  const config = packResultConfig({
+    quest: {id: 100, name: '测试关卡', classLabel: 'Caster', extra: 'ignored'},
+    mode: 'runs',
+    level: 12,
+    lanternTarget: null,
+    mustFinishAuto: 1,
+    forceGrouping: true,
+    memoryMode: 'low',
+    formations: [[], []],
+  });
+  assert.deepEqual(config, {
+    quest: {name: '测试关卡', classLabel: 'Caster'},
+    mode: 'runs',
+    level: 12,
+    lanternTarget: null,
+    mustFinishAuto: true,
+    forceGrouping: true,
+    memoryMode: 'low',
+    formationCount: 2,
+  });
+
+  assert.deepEqual(normalizeStages({
+    baseline: 0,
+    baselineGrouped: 3,
+    fewer: -1,
+    fewerGrouped: 1.5,
+    unknown: 2,
+  }), {baseline: 0, baselineGrouped: 3});
+
+  const record = packResultRecord({
+    result: {steps: []},
+    config,
+    showingFewer: true,
+    stages: {baseline: 2, bad: 9},
+    fingerprint: 'deadbeef01234567',
+    savedAt: 123456,
+  });
+  assert.equal(record.version, 1);
+  assert.equal(record.savedAt, 123456);
+  assert.equal(record.showingFewer, true);
+  assert.deepEqual(record.stages, {baseline: 2});
+  assert.equal(record.fingerprint, 'deadbeef01234567');
+  assert.equal(isValidResultRecord(record), true);
+  assert.equal(isValidResultRecord({result: {}, config}), false);
+  assert.equal(isValidResultRecord(null), false);
+});
+
+test('hashFingerprint is deterministic, sensitive to changes and handles non-serializable input', () => {
+  const a = hashFingerprint({questKey: '1/2', level: 10, arr: [1, 2]});
+  const b = hashFingerprint({questKey: '1/2', level: 10, arr: [1, 2]});
+  const c = hashFingerprint({questKey: '1/2', level: 11, arr: [1, 2]});
+  assert.match(a, /^[0-9a-f]{16}$/);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  const circular = {};
+  circular.self = circular;
+  assert.equal(hashFingerprint(circular), '');
 });
