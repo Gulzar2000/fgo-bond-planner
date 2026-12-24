@@ -1271,3 +1271,81 @@ test('auto dreamfire prefers higher-star servant when per-run bond rate is ident
   }));
   assert.equal(result.feeds[0].id, 2);
 });
+
+test('automatic conditional CEs are omitted when they only match capped or Bond-15 teammates', () => {
+  const caster = {...person(1, [104]), variants: {4: {cost: 16, traits: [104]}}};
+  const saber = {...person(2, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const low = {...person(3, [105]), variants: {4: {cost: 4, traits: [105]}}};
+  const high = {...person(4, [105]), variants: {4: {cost: 12, traits: [105]}}};
+  const casterCe = {...card(11, [effect(200, 0, [104])]), cost: 12};
+  const lunchCe = {...card(12, [effect(100)]), cost: 12};
+  const data = catalog([caster, saber, low, high], [casterCe, lunchCe]);
+  const player = account([held(1, 1500, 15, 15), held(2), held(3), held(4)], [11, 12]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({
+      exact, runLimit: 1, maxCost: 52, quest: {bond: 100, ap: 40},
+      slots: [{servant: 1}, {servant: 2}, {}],
+    }));
+    const equippedIds = result.steps[0].cards.flat().filter(Boolean).map(({id}) => id);
+    assert.deepEqual(equippedIds, [12]);
+    assert.equal(result.steps[0].cost, 16 + 12 + 12 + 12);
+    assert.equal(result.steps[0].members[2], 4);
+  }
+});
+
+test('automatic conditional CEs stay equipped until the matching servant caps and are omitted afterwards', () => {
+  const caster = {...person(1, [104]), variants: {4: {cost: 16, traits: [104]}}};
+  const saber = {...person(2, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const casterCe = {...card(11, [effect(200, 0, [104])]), cost: 12};
+  const lunchCe = {...card(12, [effect(100)]), cost: 12};
+  const data = catalog([caster, saber], [casterCe, lunchCe]);
+  const player = account([held(1, 1490, 14, 15), held(2)], [11, 12]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({
+      exact, level: 9, finishLanterns: false, runLimit: 3, maxCost: 60, quest: {bond: 100, ap: 40},
+      slots: [{servant: 1, allowFixed15: true}, {servant: 2}],
+    }));
+    assert.deepEqual(result.steps.map((row) => ({
+      runs: row.runs,
+      cards: row.cards.flat().filter(Boolean).map(({id}) => id).sort(),
+      cost: row.cost,
+    })), [
+      {runs: 1, cards: [11, 12], cost: 52},
+      {runs: 2, cards: [12], cost: 40},
+    ]);
+  }
+});
+
+test('lantern mode omits conditional CEs that only match a capped servant without an assigned dreamfire', () => {
+  const caster = {...person(1, [104]), variants: {4: {cost: 16, traits: [104]}}};
+  const saber = {...person(2, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const casterCe = {...card(11, [effect(200, 0, [104])]), cost: 12};
+  const lunchCe = {...card(12, [effect(100)]), cost: 12};
+  const data = catalog([caster, saber], [casterCe, lunchCe]);
+  const player = account([held(1, 1000, 10, 10), held(2, 1000, 10, 10)], [11, 12]);
+  const result = plan(data, player, config({
+    mode: 'runs', level: 10, runLimit: 2, autoLanterns: 0, maxCost: 60, exact: false,
+    quest: {bond: 100, ap: 40},
+    manualLanterns: [{id: 2, maxLevel: 11, mustFinish: true}],
+    slots: [{servant: 1}, {servant: 2}],
+  }));
+  assert.deepEqual(result.steps[0].cards.flat().filter(Boolean).map(({id}) => id), [12]);
+  assert.equal(result.steps[0].cost, 40);
+});
+
+test('automatic CEs that only increase raw bond on a capped teammate after the earner hits rateCap are omitted', () => {
+  const capped = {...person(1, [104]), variants: {4: {cost: 16, traits: [104]}}};
+  const earner = {...person(2, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const targeted = {...card(11, [effect(100, 0, [100])]), cost: 12};
+  const universal = {...card(12, [effect(50)]), cost: 12};
+  const data = {...catalog([capped, earner], [targeted, universal]), rateCap: 350};
+  const player = account([held(1, 1500, 15, 15), held(2)], [11, 12]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({
+      exact, runLimit: 1, maxCost: 60, quest: {bond: 100, ap: 40},
+      slots: [{servant: 1}, {servant: 2}],
+    }));
+    assert.deepEqual(result.steps[0].cards.flat().filter(Boolean).map(({id}) => id), [11]);
+    assert.equal(result.steps[0].cost, 40);
+  }
+});
