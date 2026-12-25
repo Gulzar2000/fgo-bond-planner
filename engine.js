@@ -429,6 +429,27 @@ function createBondEngine() {
       const freeItems = ownItems.filter((item) => item.isOwned && !fixedIds.has(item.identity));
       template.ownGroups = groupCEs(freeItems, false, cePriorities);
       template.freeGroups = groupCEs(freeItems, true, cePriorities);
+      // Locked party effects stack independently of the remaining automatic slots.
+      const lockedEffects = [];
+      let ownSlots = 0, supportSlots = 0;
+      for (const slot of slots) {
+        const wearers = slot.formProfile ? [slot.formProfile] : slot.servant
+          ? people[personById.get(slot.servant)].profiles : null;
+        for (const card of slot.grand ? [slot.lock, slot.rewardLock] : [slot.lock]) {
+          if (!card) {
+            if (slot.support) supportSlots++;
+            else ownSlots++;
+            continue;
+          }
+          for (const effect of card.effects) {
+            if (effect.team && (!wearers || wearers.some((p) => wearerMatches(effect, p.traits)))) lockedEffects.push(effect);
+          }
+        }
+      }
+      template.supportGroups = fixedSupportIds.size
+        ? groupCEs(supportItems.filter((item) => !fixedSupportIds.has(item.identity)), true) : supportGroups;
+      template.estimateGear = {lockedEffects, ownSlots, supportSlots, own: template.ownGroups,
+        support: supportSlots ? template.supportGroups : [], estimates: new Map()};
       const hasOpenSlot = slots.some((slot) => !slot.support && !slot.servant);
       template.eligible = people.map((p) => locked.has(p.id) ||
         hasOpenSlot && !excludedServants.has(p.id) && p.cost + fixedCost <= maxCost);
@@ -438,7 +459,15 @@ function createBondEngine() {
     const initial = people.map((p, i) => eligible[i] ? p.room : 0);
     const targets = people.map((p, i) => eligible[i] ? p.gap : 0);
     const memory = Object.hasOwn(memoryLimits, config.memoryMode) ? memoryLimits[config.memoryMode] : memoryLimits.normal;
+    // At most one servant effect bundle and two CE bundles per position.
+    const maxFlat = (items) => items.reduce((max, item) =>
+      Math.max(max, sum(item.effects.map((e) => Math.max(0, e.flat)))), 0);
+    const profiles = people.flatMap((p) => p.profiles).concat(templates.flatMap((t) =>
+      t.slots.flatMap((slot) => slot.formProfile ?? [])));
+    const gainCeiling = Math.ceil(Math.ceil(quest.bond * 1240 / 1000) * (1000 + cap) / 1000) +
+      6 * (maxFlat(profiles) + 2 * maxFlat([...ownItems, ...supportItems]));
     return {config, quest, cap, maxRuns, hardRunLimit, templates, people, personById, initial, targets, eligible, grandMax, memory, optimizeQuartz,
+      gearCache: new Map(), gainCeiling,
       ownMap, supportMap, supportGroups, missingThresholds, unsupported, catchUpGoals};
   }
 
@@ -627,6 +656,19 @@ function createBondEngine() {
   }
 
   function optimizeGear(ctx, team, grand, remaining, scoreRoom, multiplier, fillOnly) {
+    // Only reuse within this plan. Beyond the ceiling neither cap can affect
+    // equipment scoring. Quartz progress also depends on absolute points.
+    const cache = ctx.gearCache;
+    let key;
+    if (!ctx.optimizeQuartz && Number.isFinite(ctx.gainCeiling)) {
+      const limit = ctx.gainCeiling * multiplier;
+      const capKey = (n) => n >= limit ? '*' : n === 0 ? 0 : n + '/' + multiplier;
+      const state = team.map((i) => i == null ? '-' :
+        [i, +activeBond15(ctx, remaining, i), +activeMember(ctx, i, remaining, fillOnly),
+          capKey(remaining[i]), capKey(scoreRoom[i])].join(','));
+      key = [ctx.formationIndex, [...grand].join(','), +fillOnly, ...state].join('|');
+      if (cache.has(key)) return cache.get(key);
+    }
     let best = null;
     for (const profiles of teamProfiles(ctx, team)) {
       const candidate = optimizeProfileGear(ctx, team, profiles, grand, remaining, scoreRoom, multiplier, fillOnly);
@@ -638,22 +680,31 @@ function createBondEngine() {
           activeRaw(ctx, team, candidate.raw, remaining, fillOnly) - activeRaw(ctx, team, best.raw, remaining, fillOnly) ||
           candidate.filledCEs - best.filledCEs) > 0) best = candidate;
     }
+    if (key) {
+      if (cache.size >= Math.min(512, ctx.memory.rotationTeams)) cache.delete(cache.keys().next().value);
+      cache.set(key, best);
+    }
     return best;
   }
 
   function optimizeProfileGear(ctx, team, profiles, grand, remaining, scoreRoom, multiplier, fillOnly) {
     const active = fillOnly ? null : team.map((member) => activeMember(ctx, member, remaining, false));
     const {gear, base, cost} = buildLoadout(ctx, profiles, grand, active);
-    if (cost > ctx.config.maxCost) return null;
+    let reserved = sum(gear.map((slot) => slot.locked ? slot.options[0].cost : 0));
+    if (cost + reserved > ctx.config.maxCost) return null;
     const bonus = bond15Members(ctx, team, remaining).length * bond15Rate;
     let states = [{cost, rates: base.map((v) => v[0]), flats: base.map((v) => v[1]), choices: [], score: 0}];
     for (const [index, slot] of gear.entries()) {
+      if (slot.locked) reserved -= slot.options[0].cost;
       const final = index === gear.length - 1;
       const compare = (a, b) => b.quartz - a.quartz || b.score - a.score || b.extra - a.extra || b.rawScore - a.rawScore || b.filled - a.filled ||
         (final ? b.cost - a.cost : a.cost - b.cost);
       const next = [];
       for (const state of states) for (const option of slot.options) {
-        if (state.cost + (option?.cost ?? 0) > ctx.config.maxCost) continue;
+        if (state.cost + (option?.cost ?? 0) + reserved > ctx.config.maxCost) continue;
+        if (option?.items.length === 1 && !option.items[0].other &&
+            state.choices.some((c) => c?.support === option.support && c?.items.length === 1 &&
+              !c.items[0].other && c.items[0].identity === option.items[0].identity)) continue;
         const draft = nextGear(state, option);
         const raw = resultFor(ctx, team, draft.rates, draft.flats, bonus);
         draft.quartz = fillOnly ? 0 : quartzProgress(ctx, team, raw, remaining, multiplier, scoreRoom);
@@ -686,15 +737,20 @@ function createBondEngine() {
     return ctx.config.mode === 'all' ? targetRoom(ctx, remaining) : remaining;
   }
 
-  function estimateBondPerRun(person, questBond, groups) {
+  function estimateBondPerRun(person, questBond, gear) {
+    if (gear.estimates.has(person.id)) return gear.estimates.get(person.id);
     const base = Math.max(questBond, 1);
-    return Math.max(...person.profiles.map(({traits, effects}) => {
-      const targeted = groups.map((group) => sum(group.effects.map((effect) =>
-        targetMatches(effect, traits) ? effect.rate + effect.flat * 1000 / base : 0)));
-      const gearRate = sum(targeted.sort((a, b) => b - a).slice(0, 4));
+    const estimate = Math.max(...person.profiles.map(({traits, effects}) => {
+      const value = (effect) => targetMatches(effect, traits) ? effect.rate + effect.flat * 1000 / base : 0;
+      const bestRates = (groups, slots) => slots ? sum(groups.map((group) => sum(group.effects.map(value)))
+        .sort((a, b) => b - a).slice(0, slots)) : 0;
+      const gearRate = sum(gear.lockedEffects.map(value)) + bestRates(gear.own, gear.ownSlots) +
+        bestRates(gear.support, gear.supportSlots);
       const eventRate = sum(effects.map((effect) => effect.rate + effect.flat * 1000 / base));
       return questBond * (1.4 + (gearRate + eventRate) / 1000);
     }));
+    gear.estimates.set(person.id, estimate);
+    return estimate;
   }
 
   function teamTemplates(ctx, remaining, scoreRoom, multiplier, fillOnly) {
@@ -704,10 +760,9 @@ function createBondEngine() {
     const pool = ctx.people.map((person, i) => ({person, i}))
       .filter(({person, i}) => !ctx.locked.has(person.id) && ctx.eligible[i] && (!ctx.autoEligible || ctx.autoEligible[i]));
     const fixedCost = ctx.fixedCost;
-    const groups = [...ctx.ownGroups, ...ctx.supportGroups];
     const quartz = new Map();
     const estimates = new Map(pool.map(({person, i}) => {
-      const estimate = estimateBondPerRun(person, ctx.quest.bond, groups);
+      const estimate = estimateBondPerRun(person, ctx.quest.bond, ctx.estimateGear);
       if (ctx.optimizeQuartz && !fillOnly) {
         const start = person.points + gained(ctx, remaining, i);
         quartz.set(i, rewardProgress(person, start, start + Math.min(scoreRoom[i], estimate * multiplier),
@@ -724,6 +779,9 @@ function createBondEngine() {
     const priorities = ctx.config.mode === 'all' && !fillOnly ? ['cost', 'gap', 'earning'] : ['cost', 'gap'];
     if (quartz.size) priorities.push('quartz');
     const preferExpensive = ctx.teamFocus === 'expensive';
+    const slots = [...open].sort((a, b) => Number(!!ctx.slots[b].lock) - Number(!!ctx.slots[a].lock) || a - b);
+    const mandatoryCount = slots.filter((i) => ctx.slots[i].lock).length;
+    const reserves = mandatoryCount > 1 ? [...pool].sort(cheapest).slice(0, mandatoryCount) : [];
     for (const costBias of [0, 0.012, 0.045, 0.1, 0.25]) for (const priority of priorities) {
       const order = [...pool].sort((a, b) =>
         (priority === 'earning' ? Number(remaining[b.i] > 0) - Number(remaining[a.i] > 0) : 0) ||
@@ -735,13 +793,13 @@ function createBondEngine() {
       const team = [...fixed];
       const used = new Set();
       let cost = fixedCost;
-      const slots = [...open].sort((a, b) => Number(!!ctx.slots[b].lock) - Number(!!ctx.slots[a].lock) || a - b);
       for (const [n, pos] of slots.entries()) {
-        const mandatory = slots.slice(n + 1).filter((i) => ctx.slots[i].lock).length;
+        const mandatory = Math.max(0, mandatoryCount - n - 1);
         const chosen = order.find(({person, i}) => {
           if (used.has(i) || cost + person.cost > ctx.config.maxCost) return false;
-          const reserves = mandatory ? pool.filter((entry) => entry.i !== i && !used.has(entry.i)).sort(cheapest).slice(0, mandatory) : [];
-          return reserves.length === mandatory && cost + person.cost + sum(reserves.map((r) => r.person.cost)) <= ctx.config.maxCost;
+          if (!mandatory) return true;
+          const rest = reserves.filter((entry) => entry.i !== i && !used.has(entry.i)).slice(0, mandatory);
+          return rest.length === mandatory && cost + person.cost + sum(rest.map((r) => r.person.cost)) <= ctx.config.maxCost;
         });
         if (!chosen) continue;
         team[pos] = chosen.i;
@@ -759,6 +817,27 @@ function createBondEngine() {
         smaller[pos] = null;
         templates.set(smaller.join(','), smaller);
       }
+    }
+    // Small rosters can afford to compare pairs that no individual ranking
+    // proposes, including pairs sharing the same automatic party cards.
+    if (ctx.comparePairs && pool.length <= 7 && open.length <= 2 &&
+        ctx.ownGroups.length + ctx.estimateGear.support.length <= 6) {
+      const team = [...fixed];
+      function addTeams(n, cost) {
+        if (n === slots.length) {
+          templates.set(team.join(','), [...team]);
+          return;
+        }
+        const pos = slots[n];
+        if (!ctx.slots[pos].lock) addTeams(n + 1, cost);
+        for (const {i, person} of pool) {
+          if (team.includes(i) || cost + person.cost > ctx.config.maxCost) continue;
+          team[pos] = i;
+          addTeams(n + 1, cost + person.cost);
+          team[pos] = null;
+        }
+      }
+      addTeams(0, fixedCost);
     }
     return [...templates.values()];
   }
@@ -810,23 +889,30 @@ function createBondEngine() {
       nextMembers[pos] = memberIndex;
       nextProfiles[pos] = profile;
     }
-    const rates = nextProfiles.map(() => 0);
-    const flats = nextProfiles.map(() => 0);
+    // With unchanged party effects only the replaced recipients need rescoring.
+    const localOnly = replacements.every(([pos, , profile]) => !profile.effects.length &&
+      !current.profiles[pos]?.effects.length && !current.equipped[pos].some((card) =>
+        card?.effects.some((e) => e.team && (e.wearerTrait || e.wearer?.length))));
+    const rates = localOnly ? [...current.rates] : nextProfiles.map(() => 0);
+    const flats = localOnly ? [...current.flats] : nextProfiles.map(() => 0);
+    const targets = localOnly ? replacements.map(([pos]) => pos) : nextProfiles.map((_, i) => i);
+    for (const pos of targets) rates[pos] = flats[pos] = 0;
+    function apply(effects, traits, wearer) {
+      for (const effect of effects) {
+        if (!wearerMatches(effect, traits)) continue;
+        for (const pos of targets) {
+          if ((!effect.team && pos !== wearer) || !nextProfiles[pos] || !targetMatches(effect, nextProfiles[pos].traits)) continue;
+          rates[pos] += effect.rate;
+          flats[pos] += effect.flat;
+        }
+      }
+    }
     for (const [wIdx, slot] of local.slots.entries()) {
       const wearer = nextProfiles[wIdx];
       if (!wearer && !slot.support) continue;
       const traits = wearer?.traits ?? noTraits;
-      for (const [tIdx, pair] of contribution(wearer?.effects ?? [], traits, nextProfiles, wIdx).entries()) {
-        rates[tIdx] += pair[0];
-        flats[tIdx] += pair[1];
-      }
-      for (const [, card] of current.equipped[wIdx].entries()) {
-        if (!card) continue;
-        for (const [tIdx, pair] of contribution(card.effects, traits, nextProfiles, wIdx).entries()) {
-          rates[tIdx] += pair[0];
-          flats[tIdx] += pair[1];
-        }
-      }
+      if (wearer) apply(wearer.effects, traits, wIdx);
+      for (const card of current.equipped[wIdx]) if (card) apply(card.effects, traits, wIdx);
     }
     return scoreTeam(local, {
       ...current,
@@ -841,7 +927,7 @@ function createBondEngine() {
   }
 
   function upgradeTeamCost(ctx, best, remaining, scoreRoom, multiplier, fillOnly) {
-    if (!best || ctx.skipCostUpgrade || best.cost >= ctx.config.maxCost) return best;
+    if (!best || ctx.skipCostUpgrade) return best;
     const template = ctx.templates[best.formationIndex];
     const local = {...ctx, ...template};
     const openPositions = local.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
@@ -899,7 +985,7 @@ function createBondEngine() {
     }
 
     // Pass 2: two-slot cost/rarity rebalancing (e.g. [7, 7] -> [12, 4], or [12, 7] -> [16, 3])
-    if (openPositions.length >= 2) {
+    if (openPositions.length >= 2 && best.cost < ctx.config.maxCost) {
       let pairImproved = true;
       while (pairImproved) {
         pairImproved = false;
@@ -947,6 +1033,31 @@ function createBondEngine() {
           }
         }
       }
+    }
+    // Check actual coverage even at full COST. Rank with the current cards, then
+    // validate the winning swap with fresh forms, grand slots and equipment.
+    if (!current.equipped.some((cards) => cards.some((card) => card?.effects.some((effect) =>
+      effect.target?.length || effect.groups?.length)))) return current;
+    for (const pos of openPositions) {
+      if (current.members[pos] == null) continue;
+      const used = new Set(current.members);
+      const budget = ctx.config.maxCost - current.cost + current.profiles[pos].cost;
+      let winner = null, winnerMetrics = currentMetrics;
+      for (const [i, person] of ctx.people.entries()) {
+        if (used.has(i) || !local.eligible[i] || (ctx.autoEligible && !ctx.autoEligible[i]) || person.cost > budget) continue;
+        for (const profile of person.profiles) {
+          if (profile.cost > budget) continue;
+          const draft = fastSwapDraft(local, current, [[pos, i, profile]], remaining);
+          const metrics = draft && teamMetrics(local, draft, remaining, scoreRoom, multiplier, fillOnly);
+          if (!metrics) continue;
+          const diff = metricsDiff(metrics, winnerMetrics);
+          if (diff > 0 || (diff === 0 && winner && compareFill(draft, winner) > 0)) {
+            winner = draft;
+            winnerMetrics = metrics;
+          }
+        }
+      }
+      if (winner) tryAccept(winner.members);
     }
     return current;
   }
@@ -1936,6 +2047,18 @@ function createBondEngine() {
       best = {steps, runs, total, remaining, stalled, segmentLimitReached};
     }
 
+    if (ctx.config.mode === 'runs' && ctx.people.length <= 12 && ctx.templates.some((t) =>
+      t.slots.filter((s) => !s.servant && !s.support).length <= 2 && t.eligible.filter(Boolean).length - t.locked.size <= 7 &&
+      t.ownGroups.length + t.estimateGear.support.length <= 6)) {
+      const pairDeadline = Math.min(deadline, Date.now() + 950);
+      for (const block of new Set([1, Math.min(ctx.maxRuns, 16)])) {
+        const pairs = greedy({...ctx, comparePairs: true}, null, {block, keep: 1, deadline: pairDeadline});
+        if (!pairs) break;
+        accept(pairs);
+        if (reachedBound(best)) return best;
+        remember(pairs);
+      }
+    }
     if (ctx.templates.length > 1) {
       report('seeds');
       const legacyDeadline = start + 1200;
@@ -2175,8 +2298,18 @@ function createBondEngine() {
   function enumerateTemplate(ctx, stopSearch, preserveFormation, limit, fillOnly = false) {
     const team = ctx.slots.map((s) => ctx.personById.get(s.servant) ?? null);
     const roster = ctx.people.flatMap((person, i) => ctx.eligible[i] && !ctx.locked.has(person.id) ? [i] : []);
-    if (roster.length > 7 || ctx.slots.length > 6) return null;
     const open = ctx.slots.filter((s) => !s.support && !s.servant).map((s) => s.index);
+    if (roster.length > (!preserveFormation && open.length <= 2 ? 12 : 7) || ctx.slots.length > 6) return null;
+    // Exact score search may canonicalize interchangeable positions. Switch
+    // minimization must retain distinct placements, even with identical gains.
+    const previousSlot = new Map();
+    const last = new Map();
+    if (!preserveFormation) for (const pos of open) {
+      if (ctx.slots[pos].lock) continue;
+      const group = [!!ctx.config.frontBonus && pos < 3, !!grandAllowed(ctx, pos)].join(',');
+      if (last.has(group)) previousSlot.set(pos, last.get(group));
+      last.set(group, pos);
+    }
     const used = new Set();
     const results = new Map();
     const stop = () => results.size >= limit || stopSearch();
@@ -2231,8 +2364,10 @@ function createBondEngine() {
       if (i === open.length) { crowns(0, new Set(), ctx.lockedGrandCount); return; }
       const pos = open[i];
       if (!ctx.slots[pos].lock) compose(i + 1);
+      const previous = previousSlot.get(pos);
+      if (previous != null && team[previous] == null) return;
       for (const index of roster) {
-        if (used.has(index)) continue;
+        if (used.has(index) || (previous != null && index < team[previous])) continue;
         used.add(index);
         team[pos] = index;
         compose(i + 1);
@@ -2360,7 +2495,8 @@ function createBondEngine() {
     const frontBase = Math.floor(ctx.quest.bond * (ctx.config.frontBonus ? 1240 : 1000) / 1000);
     const maxBond15 = Math.min(ctx.ownSlots, ctx.people.filter((person, i) => ctx.eligible[i] && person.bond15Gap <= ctx.initial[i]).length);
     const fixedProfiles = new Map(ctx.slots.filter((slot) => slot.formProfile).map((slot) => [slot.servant, [slot.formProfile]]));
-    const event = ctx.people.flatMap((person) => fixedProfiles.get(person.id) ?? person.profiles);
+    const event = ctx.people.flatMap((person) => fixedProfiles.get(person.id) ?? person.profiles)
+      .filter((profile) => profile.effects.length);
     const maxima = ctx.people.map((person, i) => {
       if (!ctx.eligible[i] || ctx.initial[i] === 0 || ctx.quest.noBattle || ctx.quest.bond === 0) return 0;
       const custom = (choices, kind) => Math.max(0, ...choices.map((choice) =>
@@ -2646,10 +2782,8 @@ function createBondEngine() {
   function chooseLanternPlan(ctx, selected, budget, progress) {
     const countMode = ctx.config.mode === 'lanterns';
     if (budget > 0 && ctx.config.autoLanternStrategy === 'bond15') {
-      const groups = ctx.templates.map((template) => template.supportIndex >= 0
-        ? [...template.ownGroups, ...ctx.supportGroups] : template.ownGroups);
-      const autoLanternPace = ctx.people.map((person, i) => Math.max(1, ...ctx.templates.map((template, j) =>
-        template.eligible[i] ? estimateBondPerRun(person, ctx.quest.bond, groups[j]) : 0)));
+      const autoLanternPace = ctx.people.map((person, i) => Math.max(1, ...ctx.templates.map((template) =>
+        template.eligible[i] ? estimateBondPerRun(person, ctx.quest.bond, template.estimateGear) : 0)));
       ctx = {...ctx, autoLanternPace};
     }
     const strategies = budget > 0 || countMode ? [{locked: 0, bond15: 1}, {locked: 0.8, bond15: 1.4}, {locked: 0.2, bond15: 3}]

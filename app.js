@@ -262,6 +262,7 @@ function activeStageSlot() {
 
 function currentPlanFingerprint() {
   return plannerData.hashFingerprint({
+    plannerRevision: 2,
     questKey: $('quest').value,
     config: configFromForm(),
     account: accountForPlan(),

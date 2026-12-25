@@ -20,6 +20,69 @@ const config = (patch = {}) => ({
   slots: [{}, {}], ...patch,
 });
 
+test('locked team bonuses favor a double match at full COST regardless of roster order', () => {
+  const servants = [person(1), person(2), person(3, [100]), person(4, [100, 2780])];
+  const data = catalog(servants, [card(11, [effect(200, 0, [100])]), card(12, [effect(200, 0, [2780])])]);
+  for (const ids of [[1, 2, 3, 4], [4, 3, 2, 1]]) {
+    const player = account(ids.map((id) => held(id, 900, 9)), [11, 12]);
+    const result = plan(data, player, config({exact: false, runLimit: 1, maxCost: 5,
+      slots: [{servant: 1, ce: '11:1'}, {servant: 2, ce: '12:1'}, {support: true, ce: '-1:0'}, {}]}));
+    assert.equal(result.steps[0].cost, 5);
+    assert.deepEqual(result.steps[0].gains.at(-1), [4, 14]);
+  }
+});
+
+test('actual automatic cards beat higher estimates from unequipped cards at equal or lower servant COST', () => {
+  const ces = [1, 2, 3, 4].map((trait) => card(10 + trait, [effect(trait <= 2 ? 200 : 300, 0, [trait])]));
+  for (const cost of [2, 1]) {
+    const servants = [person(1, [1, 2]), person(2, [1, 2]), person(3, [1, 2]),
+      {...person(4), variants: {4: {cost: 2, traits: [1, 3, 4]}}},
+      {...person(5), variants: {4: {cost, traits: [1, 2]}}}];
+    const player = account(servants.map(({id}) => held(id, 900, 9)), ces.map(({id}) => id));
+    const result = plan(catalog(servants, ces), player, config({exact: false, runLimit: 1, maxCost: 9,
+      slots: [{servant: 1}, {servant: 2}, {servant: 3, ce: '-1:0'}, {ce: '-1:0'}]}));
+    assert.deepEqual(result.steps[0].gains.at(-1), [5, 14]);
+    assert.equal(result.steps[0].cost, 7 + cost);
+  }
+});
+
+test('later locked CE cost is reserved even when every beam entry could buy an earlier CE', () => {
+  const ces = Array.from({length: 26}, (_, i) => card(11 + i, [effect(100 + i)]));
+  const data = catalog([person(1), person(2)], ces);
+  const player = account([held(1), held(2)], ces.map(({id}) => id));
+  for (const memoryMode of ['normal', 'low']) {
+    const result = plan(data, player, config({exact: false, runLimit: 1, maxCost: 3, memoryMode,
+      slots: [{servant: 1}, {servant: 2, ce: '11:1'}]}));
+    assert.equal(result.total, 22);
+    assert.equal(result.steps[0].cost, 3);
+    assert.deepEqual(result.steps[0].cards.map(([ce]) => ce?.id), [undefined, 11]);
+  }
+});
+
+test('pair search trades servant COST for a useful automatic CE', () => {
+  const servants = [[4, [1, 2, 3]], [3, [1]], [4, [2, 3]], [3, []], [5, [1]]]
+    .map(([cost, traits], i) => ({...person(i + 1), variants: {4: {cost, traits}}}));
+  const ces = [2, 3, 3].map((cost, i) => ({...card(11 + i, [effect(200, 0, [i + 1])]), cost}));
+  const player = account(servants.map(({id}) => held(id, 900, 9)), [11, 12, 13]);
+  for (const exact of [false, true]) {
+    const result = plan(catalog(servants, ces), player, config({runLimit: 1, maxCost: 8, exact}));
+    assert.equal(result.total, 22);
+    assert.deepEqual([...result.steps[0].members].sort(), [2, 4]);
+    assert.equal(result.steps[0].cost, 8);
+  }
+});
+
+test('exact search retains different front and rear outcomes with twelve candidates', () => {
+  const servants = Array.from({length: 14}, (_, i) => person(i + 1, i === 13 ? [1] : []));
+  const player = account(servants.map(({id}) => held(id)), [11]);
+  const result = plan(catalog(servants, [card(11, [effect(500, 0, [1])])]), player, config({
+    exact: true, runLimit: 1, frontBonus: true, slots: [{servant: 1}, {servant: 2}, {}, {}],
+  }));
+  assert.equal(result.proven, true);
+  assert.equal(result.steps[0].members[2], 14);
+  assert.equal(result.total, 52);
+});
+
 test('quartz mode counts low-rarity and special-servant rewards at the correct bond levels', () => {
   const fixtures = [
     [{...person(1), rarity: 1}, 8, 0],
@@ -325,7 +388,8 @@ test('fixed-budget rotations explore stronger plans while completing a specified
     manualLanterns: [{id: 1, maxLevel: 11, mustFinish: true}]}), ({rotationSearch}) => phases.push(rotationSearch));
   assert.ok(phases.includes('lanterns'));
   assert.equal(result.runs, 13);
-  assert.equal(result.total, 4221);
+  assert.equal(result.total, 4269);
+  assert.equal(result.total, result.steps.flatMap((step) => step.gains).reduce((total, [, gain]) => total + gain, 0));
   assert.equal(result.lanternPlan.complete, true);
   assert.deepEqual(result.feeds, [{id: 1, afterRun: 1, level: 11, source: 'manual'}]);
   assert.ok(result.steps.every(({cost, members}) => cost <= 34 && members[0] === 1));
