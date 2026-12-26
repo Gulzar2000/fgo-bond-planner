@@ -659,7 +659,8 @@ summary span {
 .stage-mark {
   display: block;
   margin: 9px 0 0 auto;
-  padding: 4px 9px;
+  min-height: 32px;
+  padding: 5px 11px;
   font-size: 12px;
 }
 
@@ -667,6 +668,28 @@ summary span {
   color: var(--accent-dark);
   border-color: #137a70;
   background: #eef8f5;
+}
+
+.completed-stages {
+  border: 1px dashed var(--line);
+  border-radius: 11px;
+  padding: 10px 14px;
+  background: var(--soft);
+}
+
+.completed-stages > summary {
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.completed-stages[open] > summary {
+  margin-bottom: 10px;
+}
+
+.completed-stages-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
 }
 
 .stage-entry,

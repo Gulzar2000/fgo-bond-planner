@@ -1477,14 +1477,14 @@ function renderSelectedPlan(result, {switchTab = true, scroll = true} = {}) {
     feedNotes.get(feed.filledAfter).unshift(element('p', `${personName(feed.id)}刷满 Lv.${feed.level}，完成 1 个梦火`, 'note stage-note lantern-fill'));
   }
   const stageSlot = activeStageSlot();
-  let currentStage = Number.isInteger(stageMarks[stageSlot]) && stageMarks[stageSlot] < result.steps.length
+  let currentStage = Number.isInteger(stageMarks[stageSlot]) && result.steps[stageMarks[stageSlot]]?.runs
     ? stageMarks[stageSlot] : undefined;
   const stages = result.steps.map((step, i) => {
     const start = runs + 1;
     runs += step.runs;
     const previous = result.steps[i - 1];
     const detail = element('details', '', 'stage');
-    detail.open = i < 3 || currentStage === i;
+    detail.open = currentStage == null ? i < 3 : i >= currentStage && i < currentStage + 3;
     const range = !step.runs ? '参考编成' : start === runs ? `第 ${fmt(start)} 局` : `第 ${fmt(start)}–${fmt(runs)} 局`;
     const label = element('summary', step.runs ? `${range}（共 ${fmt(step.runs)} 局）` : range);
     if ((resultConfig.formationCount ?? resultConfig.formations?.length ?? 1) > 1) label.append(stageValue(element('span', `编队 ${step.formationIndex + 1}`),
@@ -1576,15 +1576,11 @@ function renderSelectedPlan(result, {switchTab = true, scroll = true} = {}) {
         event.stopPropagation();
         setCurrentStage(currentStage === i ? undefined : i, true);
       };
-      detail.onclick = (event) => {
-        if (currentStage === i || window.getSelection()?.toString()) return;
-        if (detail.open && label.contains(event.target)) event.preventDefault();
-        setCurrentStage(i, true);
-      };
     }
     return {detail, mark, currentLabel};
   });
   function setCurrentStage(index, persist = false) {
+    const previousStage = currentStage;
     currentStage = index;
     if (index == null) delete stageMarks[stageSlot];
     else stageMarks[stageSlot] = index;
@@ -1593,11 +1589,32 @@ function renderSelectedPlan(result, {switchTab = true, scroll = true} = {}) {
       detail.classList.toggle('stage-current', selected);
       currentLabel.hidden = !selected;
       mark.setAttribute('aria-pressed', String(selected));
+      mark.textContent = selected ? '取消当前进度' : '标为当前进度';
     });
-    if (persist) persistResultCache();
+    const preBattleNotes = feedNotes.get(0) ?? [];
+    if (index != null && index > 0) {
+      for (let i = 0; i < index; i++) stages[i].detail.open = false;
+      stages[index].detail.open = true;
+      const completedRuns = result.steps.slice(0, index).reduce((sum, step) => sum + step.runs, 0);
+      const rangeText = completedRuns === 1 ? '第 1 局' : completedRuns > 1 ? `第 1–${fmt(completedRuns)} 局` : '';
+      const completedGroup = element('details', '', 'completed-stages');
+      completedGroup.open = false;
+      const completedSummary = element('summary', `已隐藏前面 ${fmt(index)} 段组队`);
+      completedSummary.append(element('span', rangeText ? `${rangeText} · 展开可查看或重新标记` : '展开可查看或重新标记'));
+      const completedList = element('div', '', 'completed-stages-list');
+      completedList.append(...preBattleNotes, ...stages.slice(0, index).map(({detail}) => detail));
+      completedGroup.append(completedSummary, completedList);
+      $('stages').replaceChildren(completedGroup, ...stages.slice(index).map(({detail}) => detail));
+    } else {
+      if (index === 0) stages[0].detail.open = true;
+      $('stages').replaceChildren(...preBattleNotes, ...stages.map(({detail}) => detail));
+    }
+    if (persist) {
+      persistResultCache();
+      stages[index ?? previousStage]?.detail.scrollIntoView?.({block: 'nearest'});
+    }
   }
   setCurrentStage(currentStage, false);
-  $('stages').replaceChildren(...(feedNotes.get(0) ?? []), ...stages.map(({detail}) => detail));
   $('results-tab').disabled = false;
   if (switchTab) showPlannerTab(true, scroll, true);
   else syncBackToTop();
@@ -1729,6 +1746,10 @@ async function captureResult() {
   const snapshot = $('result').cloneNode(true);
   snapshot.classList.add('results-snapshot');
   snapshot.querySelectorAll('[hidden], .result-export-actions, #export-status, #result-stale, .stage-mark').forEach((node) => node.remove());
+  snapshot.querySelectorAll('.completed-stages').forEach((group) => {
+    const list = group.querySelector('.completed-stages-list');
+    group.replaceWith(...(list ? list.childNodes : []));
+  });
   snapshot.querySelectorAll('details').forEach((node) => { node.open = true; });
   const portraitUrls = new Map();
   if ($('show-result-avatars').checked) {
