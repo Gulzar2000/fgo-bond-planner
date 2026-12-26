@@ -1413,3 +1413,69 @@ test('automatic CEs that only increase raw bond on a capped teammate after the e
     assert.equal(result.steps[0].cost, 40);
   }
 });
+
+test('male and female Kishinami Hakuno cannot be locked in the same formation', () => {
+  const data = catalog([person(2300700), person(2300800), person(1)]);
+  const player = account([held(2300700), held(2300800), held(1)]);
+  assert.throws(() => plan(data, player, config({slots: [{servant: 2300700}, {servant: 2300800}]})), /不能同队编成/);
+  const multi = plan(data, player, config({
+    exact: false, runLimit: 2,
+    formations: [[{servant: 2300700}, {servant: 1}], [{servant: 2300800}, {servant: 1}]],
+  }));
+  assert.equal(multi.steps.length > 0, true);
+  for (const step of multi.steps) {
+    assert.equal(step.members.includes(2300700) && step.members.includes(2300800), false);
+  }
+});
+
+test('locking one Kishinami Hakuno prevents the other from filling an open slot', () => {
+  const male = {...person(2300700, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const female = {...person(2300800, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const filler = {...person(1, []), variants: {4: {cost: 3, traits: []}}};
+  const data = catalog([male, female, filler], [card(11, [effect(200, 0, [100])])]);
+  const player = account([held(2300700, 900, 9), held(2300800, 900, 9), held(1, 0, 0)], [11]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({exact, runLimit: 1, maxCost: 40, slots: [{servant: 2300700}, {}]}));
+    assert.deepEqual(result.steps[0].members, [2300700, 1]);
+  }
+});
+
+test('auto selection and rotation swaps never pair male and female Kishinami Hakuno', () => {
+  const male = {...person(2300700, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const female = {...person(2300800, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const otherA = {...person(1, []), variants: {4: {cost: 7, traits: []}}};
+  const otherB = {...person(2, []), variants: {4: {cost: 3, traits: []}}};
+  const data = catalog([male, female, otherA, otherB], [card(11, [effect(200, 0, [100])])]);
+  const player = account([
+    held(2300700, 950, 9),
+    held(2300800, 950, 9),
+    held(1, 950, 9),
+    held(2, 950, 9),
+  ], [11]);
+  for (const exact of [false, true]) {
+    const result = plan(data, player, config({
+      exact, mode: 'all', level: 10, maxCost: 40, quest: {bond: 30, ap: 40}, slots: [{}, {}],
+    }));
+    for (const step of result.steps) {
+      assert.equal(step.members.includes(2300700) && step.members.includes(2300800), false);
+    }
+    const leveled = new Set(result.steps.flatMap((step) => step.reached));
+    assert.equal(leveled.has(2300700) && leveled.has(2300800), true);
+  }
+});
+
+test('upgradeTeamCost trait swap allows replacing one Hakuno with the other but never pairs them', () => {
+  const male = {...person(2300700, [100]), variants: {4: {cost: 12, traits: [100]}}};
+  const female = {...person(2300800, [100, 2780]), variants: {4: {cost: 12, traits: [100, 2780]}}};
+  const holder = {...person(1, []), variants: {4: {cost: 1, traits: []}}};
+  const data = catalog([male, female, holder], [
+    card(11, [effect(200, 0, [100])]),
+    card(12, [effect(200, 0, [2780])]),
+  ]);
+  const player = account([held(2300700, 900, 9), held(2300800, 900, 9), held(1, 900, 9)], [11, 12]);
+  const result = plan(data, player, config({
+    exact: false, runLimit: 1, maxCost: 40,
+    slots: [{servant: 1, ce: '11:1'}, {ce: '12:1'}],
+  }));
+  assert.deepEqual(result.steps[0].members, [1, 2300800]);
+});
